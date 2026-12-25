@@ -1,6 +1,6 @@
 # steersman
 
-A Rex pane that shows Claude usage and every open omp chat: status, one-line goal, plan progress and running subagents. **Ctrl+Shift+O** opens it to the right of the current pane, or closes it.
+A Rex pane that shows Claude usage and every open omp chat: status, one-line goal, plan progress and running subagents. **Ctrl+Shift+H** opens it to the right of the current pane, or closes it. Any key works; avoid ones other apps grab system-wide (AMD Radeon Software takes Ctrl+Shift+O, E, G, S and others by default).
 
 | File | What it is |
 |---|---|
@@ -45,7 +45,7 @@ A Rex pane that shows Claude usage and every open omp chat: status, one-line goa
        }
      end,
    }
-   rex.bind("ctrl+shift+o", "overview_toggle")
+   rex.bind("ctrl+shift+h", "overview_toggle")
    ```
 
 `node`, `rex` and `omp` must be on `PATH` (the pane also checks the usual Windows and Mac install folders).
@@ -75,4 +75,4 @@ Moved out of `dotfiles` (where it was `shared/rex-overview`, commit `5bc953d`) o
 
 1. Add `package.json` with `"type": "module"`, a `tsconfig.json` (`erasableSyntaxOnly`, `noEmit`) and `@oh-my-pi/pi-coding-agent` as a dev dependency for types, and `node --test` tests for the pure parts (`cut`, `width`, `until`, `bar`).
 2. Split `pane.ts` into `data.ts` (reads), `render.ts` (pure drawing) and `main.ts` (input and timers) once it passes about 600 lines.
-3. Give it a remote when you want it on GitHub; `config.yml` and `init.lua` point at this folder, so keep the path or update both.
+3. `config.yml` and `init.lua` point at this folder: if you move the clone, update both.
