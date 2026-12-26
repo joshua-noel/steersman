@@ -102,6 +102,6 @@ These rules guide well-behaved agents; they are not a security wall. An omp chat
 
 Moved out of `dotfiles` (where it was `shared/rex-overview`, commit `5bc953d`) on 25 Dec 2026. Next steps as it grows:
 
-1. Tests: `node --test` covers the rules in `bus.ts` and the omp side in `extension.ts`. Add a `tsconfig.json` and `@oh-my-pi/pi-coding-agent` as a dev dependency when type checks should run in the repo.
+1. Tests: `npm test` covers the rules in `bus.ts` and the omp side in `extension.ts`. Add a `tsconfig.json` and `@oh-my-pi/pi-coding-agent` as a dev dependency when type checks should run in the repo.
 2. Split `pane.ts` into `data.ts` (reads), `render.ts` (pure drawing) and `main.ts` (input and timers) once it passes about 600 lines.
 3. `config.yml` and `init.lua` point at this folder: if you move the clone, update both.
