@@ -3,8 +3,9 @@
 // ask, answer and start other agents (bus.ts holds the rules).
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { resolve } from "node:path";
-import { type Agent, answer, askText, box, describeAgents, findAgent, findProject, handle, isPaused, lateReplyText, LIMITS, loadAgent, type Message, nameOf, type Phase, projectOf, readLog, refuseAll, refuseStarted, saveAgent, send, settleLost, takeNext, takeReply, waitingReplies, waitReply, withdraw } from "./bus.ts";
-import { type StartOptions, startAgent } from "./start.ts";
+import { type Agent, answer, askText, box, describeAgents, findAgent, findProject, handle, isPaused, lateReplyText, listAgents, LIMITS, loadAgent, type Message, nameOf, type Phase, projectOf, readLog, refuseAll, refuseStarted, saveAgent, send, settleLost, takeFromUser, takeNext, tellAsUser, takeReply, waitingReplies, waitReply, withdraw } from "./bus.ts";
+import { changesIn, describeChanges, diffOf, splitDiff } from "./changes.ts";
+import { reviewByOther, type StartOptions, startAgent } from "./start.ts";
 
 /** The open chat, beyond its saved record. */
 type Live = {
@@ -24,7 +25,7 @@ type Live = {
 	waitingFor: Set<string>;
 	timers: NodeJS.Timeout[];
 };
-const MAIN_ONLY = ["set_goal", "list_agents", "ask_agent", "answer_agent", "start_agent"];
+const MAIN_ONLY = ["set_goal", "list_agents", "ask_agent", "answer_agent", "start_agent", "review_changes"];
 const howToAnswer = (id: string) => `When the work is done, call answer_agent with id ${id} and your complete answer, before you end your turn. Only what you pass to it is sent; the rest of what you write stays in this chat.`;
 
 // Todo phases and job snapshots are host data whose exact shape is not
@@ -63,6 +64,9 @@ async function askUser(ctx: ExtensionContext, question: string): Promise<boolean
 	return (await ctx.ui.select(question, ["No", "Yes, and remember it"])) === "Yes, and remember it";
 }
 
+/** All that an agent opened to review may use. */
+const READING = new Set(["read", "grep", "glob", "answer_agent"]);
+
 export default function steersman(pi: ExtensionAPI) {
 	const z = pi.zod;
 	pi.setLabel("Steersman");
@@ -70,6 +74,9 @@ export default function steersman(pi: ExtensionAPI) {
 	// omp gives every session, subagents included, its own call of this function.
 	let live: Live | undefined;
 	let holdUntil = 0;
+	/** This omp was opened by reviewByOther (start.ts) to look at changes and answer once. */
+	const reviewer = !!process.env.STEERSMAN_REVIEWER;
+	let once = reviewer;
 	/** Work given up before omp took it up. omp may still do so later, for example after compacting. */
 	const dropped = new Set<string>();
 	const say = (text: string) => ({ content: [{ type: "text" as const, text }] });
@@ -145,6 +152,8 @@ export default function steersman(pi: ExtensionAPI) {
 
 	function deliver(ctx: ExtensionContext, me: Live) {
 		const id = me.agent.sessionId;
+		const fromUser = Date.now() < holdUntil ? undefined : takeFromUser(id);
+		if (fromUser) pi.sendUserMessage(fromUser, ctx.isIdle() ? undefined : { deliverAs: "followUp" });
 		if (me.forAgent) {
 			const { id: mark, message, since, begun, endedAt } = me.forAgent;
 			if (endedAt && ctx.isIdle() && Date.now() - endedAt > 30_000) {
@@ -172,15 +181,89 @@ export default function steersman(pi: ExtensionAPI) {
 		if (late) {
 			const r = takeReply(id, late);
 			if (!r) return;
-			const from = readLog().find(e => e.id === late && e.type === "ask")?.toName ?? "another agent";
-			begin(late, lateReplyText(from, r));
+			const asked = readLog().find(e => e.id === late && e.type === "ask");
+			begin(late, lateReplyText(asked?.toName ?? "another agent", r, asked?.then));
 			return;
 		}
 		const message = takeNext(id);
 		if (message) begin(message.id, askText(message, howToAnswer(message.id)), message);
 	}
 
+	/** Shows a chat's changes part by part. Returns the user's comments, or undefined when they want to send nothing. */
+	async function collectComments(ctx: ExtensionContext, title: string, diff: string): Promise<{ comments: string[]; askOther: boolean } | undefined> {
+		const { parts, tooBig } = splitDiff(diff);
+		const missing = tooBig.length ? ` · too big to show: ${tooBig.join(", ")}` : "";
+		if (!parts.length) throw new Error(`Too big to show here: ${tooBig.join(", ")}`);
+		const comments: string[] = [];
+		let shown = 0;
+		let problem: unknown;
+		for (let i = 0; i < parts.length; ) {
+			const label = `${title}${parts.length > 1 ? ` · part ${i + 1} of ${parts.length}` : ""}${missing}`;
+			let result: Awaited<ReturnType<typeof ctx.annotations.open>>;
+			try {
+				result = await ctx.annotations.open({ source: { kind: "diff", diff: parts[i], label }, deliver: "none" });
+				shown++;
+			} catch (e) {
+				// omp hides lock files, images and the like, and refuses a part that has nothing else. The other parts still count.
+				problem = e;
+				i++;
+				continue;
+			}
+			if (!result) {
+				// Esc closes omp's screen at once, also while writing. omp keeps the notes, so going back shows them again.
+				// It is also the only way past a part without comments: omp has nothing to send for it.
+				const back = "Go back to the review";
+				const next = i + 1 < parts.length ? `Go on to part ${i + 2}, without comments on part ${i + 1}` : undefined;
+				const send = comments.length ? `Send the ${comments.length} comment${comments.length === 1 ? "" : "s"} from the parts before` : undefined;
+				const close = "Close without sending";
+				const pick = await ctx.ui.select("Nothing has been sent yet.", [back, next, send, close].filter(o => o !== undefined));
+				if (pick === close) return undefined;
+				if (pick === send && send) return { comments, askOther: false };
+				if (pick === next && next) i++;
+				continue;
+			}
+			if (result.kind === "diff")
+				for (const a of result.annotations) comments.push(a.scope === "line" ? `${a.path}:${a.newLine ?? `${a.oldLine} (removed line)`}\n> ${a.rawLine}\n${a.note}` : `${a.path}\n${a.note}`);
+			if (result.review) return { comments, askOther: true };
+			i++;
+		}
+		if (!shown) throw problem;
+		return { comments, askOther: false };
+	}
+
+	/** This omp was opened only to show a chat's changes. It never calls a model and closes when the user is done. */
+	async function showReview(ctx: ExtensionContext, of: string) {
+		const tell = (title: string, text: string) => ctx.ui.select(`${title} ${text}`, ["OK"]);
+		try {
+			const agent = loadAgent(of);
+			const c = agent && (await changesIn(agent.cwd));
+			if (!agent || !c?.files) return void (await tell("No changes to review.", ""));
+			const done = await collectComments(ctx, `${nameOf(agent)} · ${describeChanges(c)}`, await diffOf(c));
+			if (!done) return;
+			// The chat may have moved on with /new, or closed, while the user was reading.
+			const open = listAgents();
+			const now = open.find(a => a.sessionId === of) ?? open.find(a => a.rexBlock && a.rexBlock === agent.rexBlock && projectOf(a).key === projectOf(agent).key);
+			if (done.comments.length) {
+				const file = tellAsUser(now?.sessionId ?? of, `My review of your changes (${describeChanges(c)}):\n\n${done.comments.join("\n\n")}`);
+				if (!now) await tell("That chat has closed.", `Your comments are saved in ${file}. An omp chat gets them when you open it again.`);
+			}
+			if (done.askOther) {
+				const { started, text } = now ? await reviewByOther(now, true, async () => false) : { started: false, text: "That chat has closed, so no reviewer was started." };
+				if (!started) await tell(text, "");
+			}
+		} catch (e) {
+			await tell("The review stopped:", e instanceof Error ? e.message : String(e));
+		} finally {
+			ctx.shutdown();
+		}
+	}
+
 	pi.on("session_start", async (_event, ctx) => {
+		const reviewOf = process.env.STEERSMAN_REVIEW;
+		if (reviewOf) {
+			if (ctx.agent.kind === "main") ctx.setTimeout(() => showReview(ctx, reviewOf), 0);
+			return;
+		}
 		if (ctx.agent.kind !== "main") {
 			// Subagents answer to their own chat: keep these tools out of their prompt.
 			await pi.setActiveTools(pi.getActiveTools().filter(t => !MAIN_ONLY.includes(t)));
@@ -238,7 +321,12 @@ export default function steersman(pi: ExtensionAPI) {
 		};
 	});
 
-	pi.on("agent_end", async event => {
+	// A reviewer opened for one answer closes after it, unless the user has started using the chat.
+	pi.on("input", async () => {
+		once = false;
+	});
+
+	pi.on("agent_end", async (event, ctx) => {
 		if (!live) return;
 		if (!event.willContinue) {
 			live.agent.busy = false;
@@ -251,8 +339,12 @@ export default function steersman(pi: ExtensionAPI) {
 			work.endedAt = undefined;
 			return;
 		}
-		if (work.message) work.endedAt = Date.now();
-		else live.forAgent = undefined;
+		if (work.message) {
+			work.endedAt = Date.now();
+			return;
+		}
+		live.forAgent = undefined;
+		if (once) ctx.shutdown();
 	});
 
 	pi.on("session_shutdown", async () => closeChat("was closed"));
@@ -260,6 +352,8 @@ export default function steersman(pi: ExtensionAPI) {
 	// omp can message other omp chats by process number. That path knows nothing about projects,
 	// limits or the message log, so send agents through ask_agent instead.
 	pi.on("tool_call", async event => {
+		// omp's --tools does not switch off tools from extensions and MCP servers, so hold a reviewer to reading here.
+		if (reviewer && !READING.has(event.toolName)) return { block: true, reason: "You are a reviewer: you can only read, and answer with answer_agent." };
 		const input = event.input as { path?: unknown; command?: unknown };
 		// Look at what the shell would do, not at text it only prints or searches for. This is a guard rail,
 		// so a very long command is let through instead of being searched slowly.
@@ -396,6 +490,22 @@ export default function steersman(pi: ExtensionAPI) {
 			try {
 				const { agent, note } = await startAgent(live.agent, params as StartOptions, q => askUser(ctx, q));
 				return say(`Started ${agent.title} (${handle(agent)}): ${note}. Its answer will arrive as a message; you need not wait for it.`);
+			} catch (e) {
+				return say(`Not started: ${e instanceof Error ? e.message : e}`);
+			}
+		},
+	});
+
+	pi.registerTool({
+		name: "review_changes",
+		label: "Review changes",
+		description:
+			"Have an agent of another provider (Codex) review the changes in this chat's folder, read-only, in its own tab. Its findings arrive later as a message. Use when the user asks for a second opinion or review of your work.",
+		parameters: z.object({}),
+		async execute(_id, _params, _signal, _onUpdate, ctx) {
+			if (!live) return say("Only the main chat can ask for a review.");
+			try {
+				return say((await reviewByOther(live.agent, false, q => askUser(ctx, q))).text);
 			} catch (e) {
 				return say(`Not started: ${e instanceof Error ? e.message : e}`);
 			}

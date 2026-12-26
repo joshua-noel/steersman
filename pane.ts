@@ -5,9 +5,10 @@
 import { execFile } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { type Agent as Chat, DIR, isPaused, type LogEntry, listAgents, plain, projectOf, readLog, setPaused } from "./bus.ts";
+import { type Agent as Chat, DIR, isPaused, type LogEntry, listAgents, loadAgent, plain, projectOf, readLog, setPaused } from "./bus.ts";
 import { goToBlock, needsYou, programStatus, type RexStatus } from "./rex.ts";
-import { OMP as findOmp } from "./start.ts";
+import { type Changes, changesIn } from "./changes.ts";
+import { OMP as findOmp, openReview, reviewByOther } from "./start.ts";
 
 mkdirSync(DIR, { recursive: true });
 const PREFS = join(DIR, "pane-prefs.json");
@@ -39,6 +40,7 @@ let view: "list" | "detail" | "messages" = "list";
 let messages: LogEntry[] = [];
 let paused = isPaused();
 const projects = new Map<string, string>();
+const changes = new Map<string, Changes | undefined>();
 let selected = 0;
 let detailId = "";
 let hits: Hit[] = [];
@@ -75,6 +77,23 @@ async function loadStatus() {
 			}
 		}),
 	);
+}
+
+const lastState = new Map<string, string>();
+const askAgain = new Map<string, number>();
+/** Asking git is slow, so only when a chat stops working, when it is first seen, or while it is looked at. */
+async function loadChanges() {
+	for (const c of chats) {
+		const state = status.get(c.sessionId)?.state ?? "";
+		const shown = view === "detail" && c.sessionId === detailId;
+		const ended = lastState.get(c.sessionId) !== state && state !== "working";
+		lastState.set(c.sessionId, state);
+		if (!ended && !(shown && Date.now() > (askAgain.get(c.sessionId) ?? 0))) continue;
+		const began = Date.now();
+		changes.set(c.sessionId, await changesIn(c.cwd).catch(() => undefined));
+		// A huge folder takes seconds; spend at most a twentieth of the time on it.
+		askAgain.set(c.sessionId, Date.now() + 20 * (Date.now() - began));
+	}
 }
 
 async function loadUsage() {
@@ -286,6 +305,12 @@ function origin(c: Chat): string {
 	return [c.kind === "codex" ? "Codex" : "omp", projects.get(c.sessionId) ?? "", names.length ? `waiting for ${names.join(", ")}` : ""].filter(Boolean).join(" · ");
 }
 
+function changeLine(c: Chat): string {
+	const d = changes.get(c.sessionId);
+	if (!d?.files) return "";
+	return `${fg(TEXT, `${d.files} file${d.files === 1 ? "" : "s"}`)} ${fg(GREEN, `+${d.added}`)} ${fg(RED, `-${d.removed}`)} ${fg(GREY, `on ${oneLine(d.branch)}`)}`;
+}
+
 function card(c: Chat, w: number, isSel: boolean): string[] {
 	const l = look(c.sessionId);
 	const inner = w - 4;
@@ -294,6 +319,7 @@ function card(c: Chat, w: number, isSel: boolean): string[] {
 	];
 	if (c.goal) lines.push(fg(TEXT, cut(c.goal, inner)));
 	if (steps(c).length) lines.push(progressLine(c, inner));
+	if (changeLine(c)) lines.push(cut(changeLine(c), inner));
 	const msg = status.get(c.sessionId)?.msg;
 	if (msg) lines.push(fg(GREY, cut(msg, inner)));
 	if (c.jobs.length) {
@@ -341,6 +367,7 @@ function detailView(c: Chat | undefined, w: number): string[] {
 	if (c.goal || c.kind !== "codex") head.push(...(c.goal ? wrap(c.goal, inner).map(line => fg(TEXT, bold(line))) : [fg(GREY, "No goal yet: the chat sets one once it knows what it is for.")]));
 	if (msg) head.push(fg(GREY, cut(msg, inner)));
 	if (c.kind !== "codex") head.push("", progressLine(c, inner));
+	if (changeLine(c)) head.push("", cut(changeLine(c), inner));
 	out.push(...box(head, w, "brand", `${fg(l.color, l.icon)} ${bold(cut(titleOf(c), inner - width(l.label) - 8))}`, pill(l)), "");
 	const talk = messages.filter(m => m.from === c.sessionId || m.to === c.sessionId);
 	if (talk.length) out.push(fg(TEXT, bold("Messages")), ...messageLines(talk, w, 8), "");
@@ -430,7 +457,10 @@ function draw() {
 			chats.find(c => c.sessionId === detailId),
 			w,
 		);
-		keys = [["esc", "back"], ["g", "go to chat"], ["⇥", "this chat"], ["q", "close"]];
+		const shown = chats.find(c => c.sessionId === detailId);
+		keys = [["esc", "back"], ["g", "go to chat"]];
+		if (shown && changeLine(shown)) keys.push(["r", "review changes"], ["v", shown.kind === "codex" ? "ask omp to review" : "ask Codex to review"]);
+		keys.push(["⇥", "this chat"], ["q", "close"]);
 	} else {
 		body = listView(w, top.length, h - top.length - 2);
 		keys = [["n", "next needing you"], ["⏎", "open"], ["g", "go"], ["m", "messages"], ["s", paused ? "allow" : "stop"], ["⇥", "this chat"], ["q", "close"]];
@@ -456,9 +486,28 @@ function openSelected() {
 	}
 }
 
+const picked = () => (mode === "chat" ? chats.find(c => c.rexBlock && c.rexBlock === ANCHOR) : view === "detail" ? chats.find(c => c.sessionId === detailId) : view === "list" ? sorted()[selected] : undefined);
+
 async function goTo() {
-	const id = mode === "chat" ? undefined : view === "detail" ? detailId : sorted()[selected]?.sessionId;
-	await open(chats.find(x => x.sessionId === id));
+	if (mode !== "chat") await open(picked());
+}
+
+let starting = false;
+async function start(what: string, act: (c: Chat) => Promise<string>) {
+	const c = picked();
+	if (!c || starting) return;
+	starting = true;
+	note = `${what}…`;
+	draw();
+	try {
+		// The list holds cleaned-up copies for drawing; work with the record itself.
+		const agent = loadAgent(c.sessionId);
+		tell(agent ? await act(agent) : "That chat has closed.");
+	} catch (e) {
+		tell(oneLine(e instanceof Error ? e.message : String(e)));
+	} finally {
+		starting = false;
+	}
 }
 
 async function open(c: Chat | undefined) {
@@ -500,6 +549,8 @@ function onKey(k: string) {
 		mode = mode === "chat" ? "overview" : "chat";
 		savePrefs();
 	} else if (k === "n") void goNext();
+	else if (k === "r") void start("Opening the review", openReview);
+	else if (k === "v") void start("Starting the reviewer", async c => (await reviewByOther(c, true, async () => false)).text);
 	else if (k === "s") {
 		setPaused(!paused);
 		paused = !paused;
@@ -549,10 +600,16 @@ process.stdout.write(`${E}?1049h${E}?25l${E}?1000h${E}?1006h${E}2J`);
 
 loadChats();
 draw();
-void loadStatus().then(draw);
+void loadStatus().then(loadChanges).then(draw);
 void loadUsage().then(draw);
 setInterval(loadChats, 2000);
 setInterval(() => void loadStatus(), 3000);
+let asking = false;
+setInterval(() => {
+	if (asking) return;
+	asking = true;
+	void loadChanges().finally(() => (asking = false));
+}, 5000);
 setInterval(() => void loadUsage(), 60000);
 // Animate spinners only while something is working; otherwise redraw once a second for the clock and countdowns.
 setInterval(() => {

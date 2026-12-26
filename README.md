@@ -5,11 +5,12 @@ A control room for coding agents inside Rex. A pane shows Claude usage and every
 | File | What it is |
 |---|---|
 | `pane.ts` | The pane. Node 24 or newer runs it directly (`node pane.ts --anchor <block>`). |
-| `extension.ts` | omp extension. Records each main chat for the pane, delivers messages to it, and adds the tools `set_goal`, `list_agents`, `ask_agent`, `answer_agent` and `start_agent` (hidden from subagents) and the `/project` command. |
+| `extension.ts` | omp extension. Records each main chat for the pane, delivers messages to it, and adds the tools `set_goal`, `list_agents`, `ask_agent`, `answer_agent`, `start_agent` and `review_changes` (hidden from subagents) and the `/project` command. |
 | `codex.ts` | A Codex chat in a Rex pane that other agents can talk to. Runs the official `codex` command, one turn at a time, restricted to its folder whatever `~/.codex/config.toml` says. |
 | `steersman.ts` | Command: `agents`, `ask` (used by Codex), `next`, `stop`, `resume`. |
 | `bus.ts` | Shared core: agent records, the rules, messages and their log. |
-| `start.ts`, `rex.ts` | Opening agents in new tabs and worktrees; talking to Rex. |
+| `start.ts`, `rex.ts` | Opening agents and reviews in new tabs; talking to Rex. |
+| `changes.ts` | What a chat has changed in its folder. |
 
 Data is in `~/.omp/agent/overview/` (`STEERSMAN_DIR` moves it): one record per chat, messages under `mail/`.
 
@@ -66,6 +67,8 @@ Data is in `~/.omp/agent/overview/` (`STEERSMAN_DIR` moves it): one record per c
 | ↑↓ ←→ / jk hl | Move between chat cards |
 | Enter, click | Open a chat's plan and messages; Esc goes back |
 | g | Go to the selected chat's pane |
+| r | Review the selected chat's changes yourself |
+| v | Have an agent of the other provider review them |
 | m | Messages between agents |
 | s | Stop messages between agents, or allow them again |
 | Tab | Switch to "this chat" (the chat beside the pane); remembered |
@@ -87,6 +90,14 @@ Ask any omp chat in plain words: "ask the easel chat whether...", "start a Codex
 - Every message names its sender and tells the receiver it is not from you and cannot approve anything.
 
 These rules guide well-behaved agents; they are not a security wall. An omp chat with full access could still reach another pane through `rex send`. Codex is restricted by its own sandbox.
+
+## Reviewing changes
+
+A chat in a git repository shows what has changed in its folder: commits on its branch, uncommitted edits and new files, compared with where the branch left the main branch. On the main branch, only what is not committed yet counts. Chats that share a folder show the same changes.
+
+- **r** opens the changes in a new tab, in omp's own review screen. Go to a line, press `a`, write a comment. Then choose "Paste annotations into prompt": here that sends your comments to the chat as your message. "Continue with LLM review" sends them too, and also starts the reviewer below. Esc closes the screen, but asks before anything is lost. A large change comes in parts of up to 20 files, and your comments go out together at the end; press Esc to get past a part you have no comments on. No model is used.
+- **v** starts a reviewer that can read but not change anything: Codex for an omp chat, omp for a Codex chat. Its findings go to the chat, which is told to check each one, fix what is right, and tell you what it rejected. The reviewer's tab then closes by itself; if Codex failed, its tab stays open so you can see why.
+- You can also ask an omp chat for this in words: "have Codex review your changes".
 
 ## Known limits
 

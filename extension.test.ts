@@ -1,6 +1,7 @@
 // Runs the omp extension against a stand-in for omp, so its rules do not depend on what a model does.
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, beforeEach, type TestContext, test } from "node:test";
@@ -24,7 +25,7 @@ function fakeOmp(t: TestContext, id: string) {
 	t.mock.timers.enable({ apis: ["setInterval", "Date"], now: Date.now() });
 	const on = new Map<string, Handler[]>();
 	const tools = new Map<string, Tool>();
-	const o = { idle: true, session: id, jobs: [] as string[], sent: [] as string[], aborted: 0, cancelled: [] as string[] };
+	const o = { idle: true, session: id, jobs: [] as string[], sent: [] as string[], aborted: 0, cancelled: [] as string[], closed: 0, later: async () => {}, shown: [] as string[], reviews: [] as unknown[], asked: [] as string[][], picks: [] as string[] };
 	const any = (): unknown => new Proxy(() => any(), { get: () => any() });
 	steersman({
 		zod: any(),
@@ -44,9 +45,18 @@ function fakeOmp(t: TestContext, id: string) {
 		hasUI: false,
 		sessionManager: { getSessionId: () => o.session },
 		setInterval,
+		setTimeout: (act: () => Promise<void>) => (o.later = act),
+		annotations: { open: async (r: { source: { diff: string } }) => {
+				o.shown.push(r.source.diff);
+				const next = o.reviews.shift();
+				if (next instanceof Error) throw next;
+				return next;
+			} },
+		ui: { select: async (_title: string, options: string[]) => (o.asked.push(options), o.picks.shift()) },
 		isIdle: () => o.idle,
 		hasPendingMessages: () => false,
 		abort: () => o.aborted++,
+		shutdown: () => o.closed++,
 		getAsyncJobSnapshot: () => ({ running: o.jobs.map(j => ({ id: j, label: j })) }),
 		cancelAsyncJob: (j: string) => o.cancelled.push(j),
 	};
@@ -188,6 +198,113 @@ test("work given up before omp took it up is withdrawn, never by stopping a turn
 	assert.equal(chat.o.aborted, 0);
 	assert.deepEqual(chat.o.cancelled, []);
 	assert.match(await chat.call("answer_agent", { id: second, answer: "late" }), /nothing was sent/);
+});
+
+test("review comments arrive as the user's words, also while messages are stopped or the chat works", async t => {
+	const chat = fakeOmp(t, "chat-aaaa12");
+	await chat.emit("session_start");
+	bus.setPaused(true);
+	chat.o.idle = false;
+	bus.tellAsUser("chat-aaaa12", "please rename this");
+	chat.seconds(1);
+	assert.deepEqual(chat.o.sent, ["please rename this"]);
+	chat.seconds(5);
+	assert.equal(chat.o.sent.length, 1);
+	bus.setPaused(false);
+});
+
+test("a reviewer closes after its answer, not before, and not once the user uses the chat", async t => {
+	for (const used of [false, true]) {
+		t.mock.timers.reset();
+		process.env.STEERSMAN_REVIEWER = "1";
+		const id = `chat-once${used ? 1 : 0}1`;
+		const chat = fakeOmp(t, id);
+		delete process.env.STEERSMAN_REVIEWER;
+		for (const toolName of ["edit", "write", "bash", "eval", "ask_agent", "start_agent", "some_mcp_tool"]) assert.ok(await chat.emit("tool_call", { toolName, input: {} }), toolName);
+		for (const toolName of ["read", "grep", "glob", "answer_agent"]) assert.equal(await chat.emit("tool_call", { toolName, input: {} }), undefined, toolName);
+		await chat.emit("session_start");
+		const asked = await ask(asker(), id);
+		chat.seconds(1);
+		await chat.emit("before_agent_start", { prompt: chat.o.sent[0] });
+		if (used) await chat.emit("input", { text: "hello" });
+		await chat.emit("agent_end");
+		assert.equal(chat.o.closed, 0);
+		await chat.emit("agent_start");
+		await chat.call("answer_agent", { id: asked, answer: "one bug" });
+		await chat.emit("agent_end");
+		assert.equal(chat.o.closed, used ? 0 : 1);
+		await chat.emit("session_shutdown");
+	}
+});
+
+test("a review asked for through the pane passes on what to do with the findings", async t => {
+	const chat = fakeOmp(t, "chat-aaaa13");
+	await chat.emit("session_start");
+	const reviewer = asker();
+	await bus.send(bus.loadAgent("chat-aaaa13") as Agent, reviewer, "review", async () => assert.fail("same project"), bus.newMessageId(), "Check each finding first.");
+	bus.answer(bus.takeNext(reviewer.sessionId) as Message, { text: "one bug" });
+	chat.seconds(1);
+	assert.match(chat.o.sent[0], /one bug[\s\S]*\[Check each finding first\.\]/);
+});
+
+test("the review screen: Esc loses nothing, a big change comes in parts, and all comments arrive once", async t => {
+	const dir = join(root, "big");
+	mkdirSync(dir);
+	const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd: dir });
+	git("init", "-q", "-b", "main");
+	git("commit", "-q", "--allow-empty", "-m", "x");
+	for (let i = 0; i < 25; i++) writeFileSync(join(dir, `f${i}.txt`), "x\n");
+	const author: Agent = { ...asker(), sessionId: "author-00001", cwd: dir };
+	bus.saveAgent(author);
+	const line = { kind: "diff", review: false, annotations: [{ scope: "line", path: "f0.txt", newLine: 1, rawLine: "+x", note: "why x?" }] };
+	const file = { kind: "diff", review: false, annotations: [{ scope: "file", path: "f9.txt", note: "drop this" }] };
+	const run = async (reviews: unknown[], picks: string[]) => {
+		t.mock.timers.reset();
+		process.env.STEERSMAN_REVIEW = author.sessionId;
+		const omp = fakeOmp(t, "review-00001");
+		await omp.emit("session_start");
+		delete process.env.STEERSMAN_REVIEW;
+		t.mock.timers.reset();
+		Object.assign(omp.o, { reviews, picks });
+		await omp.o.later();
+		assert.equal(omp.o.closed, 1);
+		assert.equal(bus.loadAgent("review-00001"), undefined, "a review is not a chat");
+		return omp.o;
+	};
+	const all = await run([undefined, line, file], ["Go back to the review"]);
+	assert.equal(all.shown.length, 3);
+	assert.equal(all.shown[0], all.shown[1]);
+	const text = bus.takeFromUser(author.sessionId) ?? "";
+	assert.match(text, /f0\.txt:1\n> \+x\nwhy x\?/);
+	assert.match(text, /f9\.txt\ndrop this/);
+	assert.equal(bus.takeFromUser(author.sessionId), undefined);
+	await run([undefined], ["Close without sending"]);
+	assert.equal(bus.takeFromUser(author.sessionId), undefined);
+	const skipped = await run([undefined, file], ["Go on to part 2, without comments on part 1"]);
+	assert.deepEqual(skipped.asked[0], ["Go back to the review", "Go on to part 2, without comments on part 1", "Close without sending"]);
+	assert.match(bus.takeFromUser(author.sessionId) ?? "", /drop this/);
+	const some = await run([line, undefined], ["Send the 1 comment from the parts before"]);
+	assert.equal(some.asked.length, 1);
+	assert.match(bus.takeFromUser(author.sessionId) ?? "", /why x/);
+	await run([line, new Error("No reviewable files")], []);
+	assert.match(bus.takeFromUser(author.sessionId) ?? "", /why x/, "a part omp cannot show does not lose the others");
+	const none = await run([new Error("No reviewable files"), new Error("No reviewable files")], ["OK"]);
+	assert.deepEqual(none.asked, [["OK"]]);
+	// While the user reads, the chat makes way for another one in the same Rex pane.
+	const sameProject: Agent = { ...author, sessionId: "after-new-001", rexBlock: "block:1" };
+	const otherProject: Agent = { ...author, sessionId: "other-proj-01", rexBlock: "block:1", cwd };
+	for (const [next, gets] of [[sameProject, true], [otherProject, false]] as const) {
+		bus.saveAgent({ ...author, rexBlock: "block:1", pid: 0 });
+		bus.saveAgent(next);
+		await run([line, file], ["OK"]);
+		assert.equal(/why x/.test(bus.takeFromUser(next.sessionId) ?? ""), gets, next.sessionId);
+		assert.equal(/why x/.test(bus.takeFromUser(author.sessionId) ?? ""), !gets);
+		bus.saveAgent({ ...next, pid: 0 });
+	}
+	bus.saveAgent({ ...author, pid: 0 });
+	const gone = await run([line, file], ["OK"]);
+	assert.deepEqual(gone.asked, [["OK"]], "the user is told where the comments are");
+	assert.match(bus.takeFromUser(author.sessionId) ?? "", /why x/);
 });
 
 test("/new answers what the old conversation still owed and opens the new one", async t => {

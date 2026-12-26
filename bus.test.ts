@@ -222,3 +222,12 @@ test("open questions survive when the log is rotated", async () => {
 	bus.settleLost(a.sessionId);
 	assert.match(bus.takeReply(a.sessionId, sent.id)?.refused ?? "", /closed before answering/);
 });
+
+test("what the user wrote for a chat waits for it, in order, and is taken once", () => {
+	const a = agent("aaaa19", A, { pid: 0 });
+	bus.tellAsUser(a.sessionId, "first");
+	const later = Date.now() + 5;
+	while (Date.now() < later);
+	bus.tellAsUser(a.sessionId, "second");
+	assert.deepEqual([bus.takeFromUser(a.sessionId), bus.takeFromUser(a.sessionId), bus.takeFromUser(a.sessionId)], ["first", "second", undefined]);
+});
