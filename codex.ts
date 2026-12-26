@@ -9,6 +9,7 @@ import { homedir } from "node:os";
 import { basename, dirname, join, relative } from "node:path";
 import { createInterface } from "node:readline";
 import { type Agent, answer, askText, box, DIR, findAgent, findProject, isPaused, lateReplyText, LIMITS, loadAgent, nameOf, openAsks, plain, readLog, refuseAll, refuseStarted, type Reply, saveAgent, send, settleLost, takeFromUser, takeNext, takeReply, waitingReplies, writeJson } from "./bus.ts";
+import { checkWatch } from "./pulls.ts";
 import { findExe } from "./start.ts";
 
 const arg = (name: string) => {
@@ -333,6 +334,7 @@ setInterval(() => {
 	readOutbox();
 	if (++ticks % 10 === 0) settleLost(id);
 	if (ticks % 75 === 0) saveAgent(me);
+	if (ticks % 300 === 0) checkWatch(me).catch(() => {});
 	// A turn the user started keeps going; "stop" ends only work that came from another agent.
 	if (forAgent && isPaused()) stopTurn("the user stopped work between agents");
 	void step();

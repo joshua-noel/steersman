@@ -5,12 +5,14 @@ A control room for coding agents inside Rex. A pane shows Claude usage and every
 | File | What it is |
 |---|---|
 | `pane.ts` | The pane. Node 24 or newer runs it directly (`node pane.ts --anchor <block>`). |
-| `extension.ts` | omp extension. Records each main chat for the pane, delivers messages to it, and adds the tools `set_goal`, `list_agents`, `ask_agent`, `answer_agent`, `start_agent` and `review_changes` (hidden from subagents) and the `/project` command. |
+| `extension.ts` | omp extension. Records each main chat for the pane, delivers messages to it, and adds the tools `set_goal`, `list_agents`, `ask_agent`, `answer_agent`, `start_agent`, `review_changes` and `watch_pull_request` (hidden from subagents) and the `/project` command. |
 | `codex.ts` | A Codex chat in a Rex pane that other agents can talk to. Runs the official `codex` command, one turn at a time, restricted to its folder whatever `~/.codex/config.toml` says. |
 | `steersman.ts` | Command: `agents`, `ask` (used by Codex), `next`, `stop`, `resume`. |
 | `bus.ts` | Shared core: agent records, the rules, messages and their log. |
 | `start.ts`, `rex.ts` | Opening agents and reviews in new tabs; talking to Rex. |
 | `changes.ts` | What a chat has changed in its folder. |
+| `pulls.ts` | Pull requests: their state, the next step, and watching. |
+| `view.ts` | Draws the pane; `pane.ts` feeds it and handles keys. |
 
 Data is in `~/.omp/agent/overview/` (`STEERSMAN_DIR` moves it): one record per chat, messages under `mail/`.
 
@@ -63,18 +65,22 @@ Data is in `~/.omp/agent/overview/` (`STEERSMAN_DIR` moves it): one record per c
 
 | Key | What it does |
 |---|---|
+| ↑↓ / jk | Choose a chat, or scroll |
+| Enter | Go to the chat |
+| Space | Details of the chat, and back |
 | n | Go to the chat that has needed you longest; again for the next one |
-| ↑↓ ←→ / jk hl | Move between chat cards |
-| Enter, click | Open a chat's plan and messages; Esc goes back |
-| g | Go to the selected chat's pane |
-| r | Review the selected chat's changes yourself |
+| r | Review the chat's changes yourself |
 | v | Have an agent of the other provider review them |
+| p | Pull request: open, push, merge or clean up, whichever comes next |
+| w | Watch the pull request, or stop watching |
+| o | Open the pull request in the browser |
 | m | Messages between agents |
 | s | Stop messages between agents, or allow them again |
-| Tab | Switch to "this chat" (the chat beside the pane); remembered |
-| q | Close the pane |
+| Tab | Only the chat beside the pane, or all chats; remembered |
+| ? | All keys |
+| Esc, q | Back, close the pane |
 
-Cards sort needs-you first, then failed, working, done, idle. Two columns when the pane is 118 columns or wider.
+The mouse works too: click a chat, a key at the bottom, or an answer. Chats are grouped as Needs you (longest waiting first), Done, Working and Quiet. From 110 columns the details stand beside the list. The pane uses your terminal's own colours.
 
 ## Agents working together
 
@@ -99,12 +105,26 @@ A chat in a git repository shows what has changed in its folder: commits on its 
 - **v** starts a reviewer that can read but not change anything: Codex for an omp chat, omp for a Codex chat. Its findings go to the chat, which is told to check each one, fix what is right, and tell you what it rejected. The reviewer's tab then closes by itself; if Codex failed, its tab stays open so you can see why.
 - You can also ask an omp chat for this in words: "have Codex review your changes".
 
+## Pull requests
+
+For a chat on a branch of a GitHub repository. Needs [`gh`](https://cli.github.com), signed in. The pane shows the pull request with whatever holds it up most: conflicts, failed checks, changes asked for, a missing review.
+
+**p** offers the next step, lists exactly what it will do, every commit and file included, and does it only after `y`. A long list has to be scrolled to its end first:
+
+- **Open:** commits what is not committed, pushes the branch and opens the pull request. On the main branch it first makes a branch `steersman/<chat name>`. It refuses while the chat is working, or when other open chats have uncommitted work in the same folder.
+- **Push** later changes to it.
+- **Merge**, with your repository's usual method, only when GitHub reports no failed or running checks, no conflict and no missing review, and only the exact commit you were shown.
+- **Clean up** after the merge. For a worktree: closes the chat and deletes the folder, with any files git ignores in it. Otherwise: goes back to the main branch. Then it deletes the branch, here and on GitHub. It refuses when something in the folder is not in the merged pull request, or when another repository (a submodule, a clone) sits inside it, or when the worktree is locked.
+
+**Watching** starts when you open a pull request with `p`; `w` turns it on for others. The chat gets a message when a check fails, someone reviews or comments, or it conflicts. An omp chat then fixes it and pushes; a Codex chat changes the files and you push them with `p`. It looks every two minutes while the chat is open, with or without the pane, and gives up after three failed checks or conflicts in a row. Only what the owner, organisation members and collaborators write, and bots' comments on lines, reaches the chat, because on a public repository anyone can write anything. You can also ask an omp chat: "open a pull request and watch it".
+
+Not supported: forks, GitHub Enterprise, and repositories whose remote is not called `origin`.
+
 ## Known limits
 
 - A Codex chat here shows its answers and commands, not the full Codex screen. To continue it there: `codex resume`.
 - Codex cannot commit in its sandbox; it leaves changes in its folder.
-- Worktrees and branches (`steersman/<name>`) stay until you merge or remove them.
-
+- Worktrees and branches (`steersman/<name>`) stay until you clean them up with `p` after a merge, or remove them.
 - Chats opened before this version was installed are listed but cannot receive messages; restart them. Chats without the extension do not appear.
 - A chat's plan appears after its next todo change (omp sends the list only on change).
 - A crashed chat's file stays behind; the pane hides it after its Rex block fails three status reads.
@@ -114,5 +134,4 @@ A chat in a git repository shows what has changed in its folder: commits on its 
 Moved out of `dotfiles` (where it was `shared/rex-overview`, commit `5bc953d`) on 25 Dec 2026. Next steps as it grows:
 
 1. Tests: `npm test` covers the rules in `bus.ts` and the omp side in `extension.ts`. Add a `tsconfig.json` and `@oh-my-pi/pi-coding-agent` as a dev dependency when type checks should run in the repo.
-2. Split `pane.ts` into `data.ts` (reads), `render.ts` (pure drawing) and `main.ts` (input and timers) once it passes about 600 lines.
-3. `config.yml` and `init.lua` point at this folder: if you move the clone, update both.
+2. `config.yml` and `init.lua` point at this folder: if you move the clone, update both.

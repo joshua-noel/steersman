@@ -5,6 +5,7 @@ import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { resolve } from "node:path";
 import { type Agent, answer, askText, box, describeAgents, findAgent, findProject, handle, isPaused, lateReplyText, listAgents, LIMITS, loadAgent, type Message, nameOf, type Phase, projectOf, readLog, refuseAll, refuseStarted, saveAgent, send, settleLost, takeFromUser, takeNext, tellAsUser, takeReply, waitingReplies, waitReply, withdraw } from "./bus.ts";
 import { changesIn, describeChanges, diffOf, splitDiff } from "./changes.ts";
+import { checkWatch, isWatching, pullState, unwatch, watch } from "./pulls.ts";
 import { reviewByOther, type StartOptions, startAgent } from "./start.ts";
 
 /** The open chat, beyond its saved record. */
@@ -25,7 +26,7 @@ type Live = {
 	waitingFor: Set<string>;
 	timers: NodeJS.Timeout[];
 };
-const MAIN_ONLY = ["set_goal", "list_agents", "ask_agent", "answer_agent", "start_agent", "review_changes"];
+const MAIN_ONLY = ["set_goal", "list_agents", "ask_agent", "answer_agent", "start_agent", "review_changes", "watch_pull_request"];
 const howToAnswer = (id: string) => `When the work is done, call answer_agent with id ${id} and your complete answer, before you end your turn. Only what you pass to it is sent; the rest of what you write stays in this chat.`;
 
 // Todo phases and job snapshots are host data whose exact shape is not
@@ -136,6 +137,8 @@ export default function steersman(pi: ExtensionAPI) {
 				}
 			}, 3000),
 			ctx.setInterval(() => deliver(ctx, me), 1000),
+			// GitHub or the network may be away for a while; the next round tries again.
+			ctx.setInterval(() => checkWatch(agent).catch(() => {}), 120_000),
 		);
 	}
 
@@ -492,6 +495,30 @@ export default function steersman(pi: ExtensionAPI) {
 				return say(`Started ${agent.title} (${handle(agent)}): ${note}. Its answer will arrive as a message; you need not wait for it.`);
 			} catch (e) {
 				return say(`Not started: ${e instanceof Error ? e.message : e}`);
+			}
+		},
+	});
+
+	pi.registerTool({
+		name: "watch_pull_request",
+		label: "Watch pull request",
+		description:
+			"Watch the open pull request of this folder's branch: you get a message when a check fails, someone reviews or comments, or it conflicts. Use after opening a pull request, or when the user asks. Never poll GitHub yourself for this.",
+		parameters: z.object({ on: z.boolean().describe("false stops watching") }),
+		async execute(_id, params, _signal, _onUpdate, ctx) {
+			if (!live) return say("Only the main chat can watch a pull request.");
+			const id = live.agent.sessionId;
+			if (!(params as { on: boolean }).on) {
+				unwatch(id);
+				return say("No longer watching.");
+			}
+			try {
+				const p = (await pullState(ctx.cwd))?.pull;
+				if (p?.state !== "OPEN") return say("This folder's branch has no open pull request.");
+				if (isWatching(id) !== p.url) watch(id, p.url);
+				return say(`Watching ${p.url}. You will get a message when something needs you; do not check it yourself.`);
+			} catch (e) {
+				return say(`Not watching: ${e instanceof Error ? e.message : e}`);
 			}
 		},
 	});
