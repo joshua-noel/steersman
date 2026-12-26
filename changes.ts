@@ -16,14 +16,14 @@ export type Changes = {
 	removed: number;
 };
 
-function git(cwd: string, args: string[], env?: NodeJS.ProcessEnv): Promise<string> {
+export function git(cwd: string, args: string[], env?: NodeJS.ProcessEnv, timeout = 30_000): Promise<string> {
 	const { promise, resolve, reject } = Promise.withResolvers<string>();
 	// The user's git settings may ask for an external diff viewer, colours or other path prefixes.
 	const fixed = ["-c", "core.quotepath=false", "-c", "color.ui=false", "-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false"];
-	execFile("git", [...fixed, ...args], { cwd, env: { ...process.env, ...env }, windowsHide: true, timeout: 30_000, maxBuffer: 64 << 20, encoding: "utf8" }, (e, out, err) => (e ? reject(new Error(err.trim() || e.message)) : resolve(out)));
+	execFile("git", [...fixed, ...args], { cwd, env: { ...process.env, GIT_OPTIONAL_LOCKS: "0", ...env }, windowsHide: true, timeout, maxBuffer: 64 << 20, encoding: "utf8" }, (e, out, err) => (e ? reject(new Error(err.trim() || e.message)) : resolve(out)));
 	return promise;
 }
-const tryGit = (cwd: string, args: string[]) => git(cwd, args).then(s => s.trim(), () => "");
+export const tryGit = (cwd: string, args: string[]) => git(cwd, args).then(s => s.trim(), () => "");
 
 /** Where this branch left the main branch, and that branch's name. Nothing on the main branch itself. */
 async function forkPoint(root: string, branch: string): Promise<{ commit: string; from: string } | undefined> {
@@ -40,9 +40,9 @@ async function forkPoint(root: string, branch: string): Promise<{ commit: string
 }
 
 /** Runs `use` with a copy of the index that also knows the new files, so the real index is never touched. */
-async function withNewFiles<T>(root: string, use: (env: NodeJS.ProcessEnv) => Promise<T>): Promise<T> {
+export async function withNewFiles<T>(root: string, use: (env: NodeJS.ProcessEnv) => Promise<T>): Promise<T> {
 	const dir = mkdtempSync(join(tmpdir(), "steersman-index-"));
-	const env = { GIT_INDEX_FILE: join(dir, "index"), GIT_OPTIONAL_LOCKS: "0" };
+	const env = { GIT_INDEX_FILE: join(dir, "index") };
 	try {
 		const real = (await git(root, ["rev-parse", "--path-format=absolute", "--git-path", "index"])).trim();
 		try {
