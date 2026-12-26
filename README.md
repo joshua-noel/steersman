@@ -65,7 +65,7 @@ Data is in `~/.omp/agent/overview/` (`STEERSMAN_DIR` moves it): one record per c
 
 | Key | What it does |
 |---|---|
-| ↑↓ / jk | Choose a chat, or scroll |
+| ↑↓ ←→ / jk hl | Choose a chat, or scroll |
 | Enter | Go to the chat |
 | Space | Details of the chat, and back |
 | n | Go to the chat that has needed you longest; again for the next one |
@@ -80,7 +80,11 @@ Data is in `~/.omp/agent/overview/` (`STEERSMAN_DIR` moves it): one record per c
 | ? | All keys |
 | Esc, q | Back, close the pane |
 
-The mouse works too: click a chat, a key at the bottom, or an answer. Chats are grouped as Needs you (longest waiting first), Done, Working and Quiet. From 110 columns the details stand beside the list. The pane uses your terminal's own colours.
+The mouse works too: click a chat, a key at the bottom, or an answer. Cards sort needs-you first (longest waiting on top), then failed, working, done, idle. Two columns when the pane is 119 columns or wider. In the details, ← goes back too.
+
+**Steps and agents.** A working chat's card shows its todo list around the current step, and its subagents: running, finished or failed. Codex chats show the plan Codex makes. A chat that makes no list has none to show; omp chats are asked to keep one for work of three or more steps. The list of subagents starts afresh when you write to the chat.
+
+**Which folder.** Changes, reviews and pull requests are about the checkout a chat is working in, not where it was started. That is the folder you named with `/project`, else the one the chat named with `set_goal` or edits files in (it takes three edits in a row to move to another). Edits made through shell commands or scripts are not noticed; name the folder then. This is never used for permissions between projects.
 
 ## Agents working together
 
@@ -111,10 +115,10 @@ For a chat on a branch of a GitHub repository. Needs [`gh`](https://cli.github.c
 
 **p** offers the next step, lists exactly what it will do, every commit and file included, and does it only after `y`. A long list has to be scrolled to its end first:
 
-- **Open:** commits what is not committed, pushes the branch and opens the pull request. On the main branch it first makes a branch `steersman/<chat name>`. It refuses while the chat is working, or when other open chats have uncommitted work in the same folder.
+- **Open:** commits what is not committed, pushes the branch and opens the pull request. On the main branch it first makes a branch `steersman/<chat name>`. It names the folder, and refuses while the chat is working, or when there is uncommitted work and another open chat has changed files in the same folder. Chats that have not shown where they work are named, so you can check.
 - **Push** later changes to it.
 - **Merge**, with your repository's usual method, only when GitHub reports no failed or running checks, no conflict and no missing review, and only the exact commit you were shown.
-- **Clean up** after the merge. For a worktree: closes the chat and deletes the folder, with any files git ignores in it. Otherwise: goes back to the main branch. Then it deletes the branch, here and on GitHub. It refuses when something in the folder is not in the merged pull request, or when another repository (a submodule, a clone) sits inside it, or when the worktree is locked.
+- **Clean up** after the merge. For a worktree: deletes the folder, and closes the chat if it was started in it, with any files git ignores in it. Otherwise: goes back to the main branch. Then it deletes the branch, here and on GitHub. It refuses when something in the folder is not in the merged pull request, or when another repository (a submodule, a clone) sits inside it, or when the worktree is locked.
 
 **Watching** starts when you open a pull request with `p`; `w` turns it on for others. The chat gets a message when a check fails, someone reviews or comments, or it conflicts. An omp chat then fixes it and pushes; a Codex chat changes the files and you push them with `p`. It looks every two minutes while the chat is open, with or without the pane, and gives up after three failed checks or conflicts in a row. Only what the owner, organisation members and collaborators write, and bots' comments on lines, reaches the chat, because on a public repository anyone can write anything. You can also ask an omp chat: "open a pull request and watch it".
 

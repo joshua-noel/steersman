@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -250,6 +251,68 @@ test("cleaning up the main folder goes back to an up to date main; a branch that
 	assert.notEqual(git(bare, "rev-parse", "work"), merged);
 });
 
+test("chats started outside the project: the folder is named, others' work is protected wherever they were started, and a chat that moved on stops it", async () => {
+	const { dir } = repo();
+	const temp = join(root, `temp${++n}`);
+	mkdirSync(temp);
+	git(dir, "switch", "-qc", "work");
+	writeFileSync(join(dir, "a.txt"), "x\n");
+	const a = chat(temp, { work: dir, touched: [dir] });
+	const text = (await planNext(a)).lines.join("\n");
+	assert.ok(text.startsWith(`In ${git(dir, "rev-parse", "--show-toplevel")}\n`), text);
+	assert.doesNotMatch(text, /have not shown/);
+
+	const quiet = chat(temp, { title: "Quiet chat" });
+	assert.match((await planNext(a)).lines.join("\n"), /have not shown where they work.*: Quiet chat/);
+	bus.saveAgent({ ...quiet, pid: 0 });
+
+	const b = chat(temp, { title: "Chat B", work: dir, touched: [dir] });
+	await assert.rejects(planNext(a), /Chat B also works in this folder/);
+	// It works elsewhere now, but what it left here is still its own.
+	const other = repo().dir;
+	bus.saveAgent({ ...b, work: other, touched: [dir, other] });
+	await assert.rejects(planNext(a), /Chat B also works in this folder/);
+	bus.saveAgent({ ...b, pid: 0 });
+
+	const plan = await planNext(a);
+	bus.saveAgent({ ...a, work: other });
+	await assert.rejects(plan.act(), /changed in the meantime/);
+	bus.saveAgent({ ...a, work: other, projectDir: dir });
+	await plan.act();
+	assert.equal(isWatching(a.sessionId), "https://github.com/o/r/pull/7");
+	await assert.rejects(planNext(chat(temp)), /tell it \/project/);
+});
+
+test("cleaning up a worktree does not close a chat that was started somewhere else", async () => {
+	const { dir } = repo();
+	const tree = join(dir, ".tmp", "w");
+	git(dir, "worktree", "add", "-q", tree, "-b", "work");
+	pull = open(git(tree, "rev-parse", "HEAD"), { state: "MERGED" });
+	outside.closePane = async () => assert.fail("closed");
+	const a = chat(root, { work: tree, rexBlock: "block:3" });
+	const c = chat(root, { title: "Chat C", projectDir: dir, work: tree, busy: true });
+	await assert.rejects(planNext(a), /Chat C also works in this folder/);
+	bus.saveAgent({ ...c, pid: 0 });
+	mkdirSync(join(tree, "server"));
+	writeFileSync(join(tree, "server", "x.js"), "setTimeout(() => {}, 60000); console.log('up')\n");
+	git(tree, "add", ".");
+	git(tree, "commit", "-qm", "server");
+	pull = open(git(tree, "rev-parse", "HEAD"), { state: "MERGED" });
+	if (process.platform === "win32") {
+		const server = spawn(process.execPath, ["x.js"], { cwd: join(tree, "server"), stdio: ["ignore", "pipe", "ignore"] });
+		await once(server.stdout, "data");
+		await assert.rejects((await planNext(a)).act(), /still using .* nothing was deleted/);
+		assert.ok(existsSync(join(tree, ".git")) && existsSync(join(tree, "server", "x.js")));
+		server.kill();
+		await once(server, "exit");
+	}
+	const plan = await planNext(a);
+	assert.doesNotMatch(plan.lines.join("\n"), /Close this chat/);
+	assert.equal(await plan.act(), "Cleaned up.");
+	assert.ok(!existsSync(tree));
+	assert.equal(bus.folderOf(a), root, "a folder that is gone no longer counts");
+});
+
 test("watching wakes the chat once for each failure, conflict or remark, and never for strangers", async () => {
 	const { dir } = repo();
 	git(dir, "switch", "-qc", "work");
@@ -262,10 +325,10 @@ test("watching wakes the chat once for each failure, conflict or remark, and nev
 		return read();
 	};
 	assert.deepEqual(await round(checks("FAILURE", "FAILURE")), [], "not watched yet");
-	watch(a.sessionId, "https://github.com/o/r/pull/7");
+	watch(a.sessionId, "https://github.com/o/r/pull/7", dir);
 	assert.deepEqual(await round({}), []);
 	const [failed] = await round(checks("FAILURE", "FAILURE"));
-	assert.match(failed, /not a message from the user.*Checks failed.*test \(https:\/\/x\/1\).*Commit and push the fix to work/s);
+	assert.match(failed, /not a message from the user.*Checks failed.*test \(https:\/\/x\/1\).*commit and push the fix to work/s);
 	assert.doesNotMatch(failed, /lint/);
 	assert.deepEqual(await round(checks("FAILURE", "FAILURE")), []);
 	const later = (s: number) => new Date(Date.now() + s * 1000).toISOString();
@@ -289,5 +352,5 @@ test("watching wakes the chat once for each failure, conflict or remark, and nev
 	assert.deepEqual(await round({ state: "CLOSED" }), []);
 	assert.equal(isWatching(a.sessionId), undefined);
 	assert.ok(!readdirSync(join(root, "data", "mail", a.sessionId)).includes("watch.json"));
-	assert.throws(() => watch(a.sessionId, "https://evil.example/o/r/pull/7"));
+	assert.throws(() => watch(a.sessionId, "https://evil.example/o/r/pull/7", dir));
 });

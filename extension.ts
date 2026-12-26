@@ -3,7 +3,7 @@
 // ask, answer and start other agents (bus.ts holds the rules).
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { resolve } from "node:path";
-import { type Agent, answer, askText, box, describeAgents, findAgent, findProject, handle, isPaused, lateReplyText, listAgents, LIMITS, loadAgent, type Message, nameOf, type Phase, projectOf, readLog, refuseAll, refuseStarted, saveAgent, send, settleLost, takeFromUser, takeNext, tellAsUser, takeReply, waitingReplies, waitReply, withdraw } from "./bus.ts";
+import { type Agent, answer, askText, box, checkoutOf, describeAgents, findAgent, findProject, folderOf, handle, type Helper, isPaused, lateReplyText, listAgents, LIMITS, loadAgent, type Message, nameOf, type Phase, projectOf, readLog, refuseAll, refuseStarted, saveAgent, send, settleLost, takeFromUser, takeNext, tellAsUser, takeReply, touch, waitingReplies, waitReply, withdraw } from "./bus.ts";
 import { changesIn, describeChanges, diffOf, splitDiff } from "./changes.ts";
 import { checkWatch, isWatching, pullState, unwatch, watch } from "./pulls.ts";
 import { reviewByOther, type StartOptions, startAgent } from "./start.ts";
@@ -65,6 +65,39 @@ async function askUser(ctx: ExtensionContext, question: string): Promise<boolean
 	return (await ctx.ui.select(question, ["No", "Yes, and remember it"])) === "Yes, and remember it";
 }
 
+/** Subagents, kept after they finish: omp itself forgets them within minutes. */
+function teamOf(old: Helper[], snap: unknown): Helper[] {
+	const s = rec(snap);
+	const seen = [...list(s.recent), ...list(s.running)].map(rec).filter(j => j.type === "task");
+	const team = new Map(old.map(h => [h.id, h]));
+	for (const j of seen) {
+		const id = String(j.id ?? "");
+		// One that finished before the user's last message was already cleared away.
+		if (!team.has(id) && j.status !== "running") continue;
+		team.set(id, {
+			id,
+			what: String(j.intent ?? "") || (j.label === id ? "" : String(j.label ?? "")),
+			state: j.status === "running" ? "running" : j.status === "completed" ? "done" : "failed",
+			percent: typeof j.completionPercent === "number" ? j.completionPercent : null,
+			at: Number(j.startTime) || Date.now(),
+			endedAt: Number(j.endTime) || undefined,
+		});
+	}
+	for (const h of team.values()) if (h.state === "running" && !seen.some(j => j.id === h.id)) team.set(h.id, { ...h, state: "done", endedAt: Date.now() });
+	return [...team.values()].slice(-40);
+}
+
+/** Files a finished tool call changed, as far as its input names them. */
+function changedFiles(toolName: string, input: Record<string, unknown>): string[] {
+	if (toolName !== "edit" && toolName !== "write") return [];
+	const text = typeof input.input === "string" ? input.input : "";
+	return [input.path, input.file_path, ...list(input.paths), ...[...text.matchAll(/^(?:@@:open|\*\*\* (?:Add|Update) File:) +(.+)$/gm)].map(m => m[1])].filter((p): p is string => typeof p === "string" && !/^[a-z]{2,}:\/\//i.test(p)).map(p => p.trim());
+}
+
+/** omp may load this file again for a subagent, so its edits reach the main chat through the process. */
+const EDITS = Symbol.for("steersman.edits");
+const shared = globalThis as { [EDITS]?: (file: string) => void };
+
 /** All that an agent opened to review may use. */
 const READING = new Set(["read", "grep", "glob", "answer_agent"]);
 
@@ -95,6 +128,8 @@ export default function steersman(pi: ExtensionAPI) {
 			title: pi.getSessionName() ?? old?.title ?? "",
 			goal: old?.goal ?? "",
 			plan: old?.plan ?? [],
+			work: old?.work,
+			touched: old?.touched,
 			jobs: [],
 			busy: false,
 			beats: true,
@@ -103,7 +138,7 @@ export default function steersman(pi: ExtensionAPI) {
 			updatedAt: 0,
 		};
 		if (agent.parent && old?.title) agent.title = old.title;
-		agent.project = findProject(agent);
+		agent.project = (reviewer && old?.project) || findProject(agent);
 		const me: Live = { agent, waitingFor: new Set(), timers: [] };
 		live = me;
 		saveAgent(agent);
@@ -116,21 +151,39 @@ export default function steersman(pi: ExtensionAPI) {
 				{
 					customType: "overview",
 					content:
-						"Overview pane: once you know what this chat is for, call set_goal with its end goal in one plain line (under 100 characters). Call it again only when the goal changes.",
+						"Overview pane: once you know what this chat is for, call set_goal with its end goal in one plain line (under 100 characters), and the folder of the repository or worktree you are changing, if any. Call it again when either changes. For work of three or more steps keep your todo list current: the user follows it in the pane.",
 					display: false,
 				},
 				{ deliverAs: "nextTurn" },
 			);
 		}
 
+		// Work moves to another checkout only after a few changes there in a row, so one note elsewhere does not move it.
+		let elsewhere: { root: string; times: number } | undefined;
+		shared[EDITS] = file => {
+			const root = checkoutOf(file);
+			if (!root) return;
+			const known = agent.touched?.includes(root);
+			touch(agent, root);
+			const before = agent.work;
+			if (root === agent.work) elsewhere = undefined;
+			else {
+				elsewhere = { root, times: elsewhere?.root === root ? elsewhere.times + 1 : 1 };
+				if (!agent.work || !checkoutOf(agent.work) || elsewhere.times >= 3) agent.work = root;
+			}
+			if (!known || before !== agent.work) saveAgent(agent);
+		};
+
 		let last = "";
 		me.timers.push(
 			ctx.setInterval(() => {
 				settleLost(id);
-				agent.jobs = jobsOf(ctx.getAsyncJobSnapshot());
+				const jobs = ctx.getAsyncJobSnapshot();
+				agent.jobs = jobsOf(jobs).filter(j => j.kind !== "task");
+				agent.team = teamOf(agent.team ?? [], jobs);
 				// A chat another agent started keeps the name it was given.
 				if (!agent.parent) agent.title = pi.getSessionName() ?? agent.title;
-				const key = JSON.stringify([agent.jobs, agent.title]);
+				const key = JSON.stringify([agent.jobs, agent.title, agent.team]);
 				if (key !== last || Date.now() - agent.updatedAt > 60_000) {
 					last = key;
 					saveAgent(agent);
@@ -149,8 +202,9 @@ export default function steersman(pi: ExtensionAPI) {
 		// omp may still hold the text and take it up in the next conversation.
 		if (live.forAgent && !live.forAgent.begun) dropped.add(live.forAgent.id);
 		live = undefined;
+		shared[EDITS] = undefined;
 		refuseAll(agent.sessionId, `${nameOf(agent)} ${why}.`);
-		saveAgent({ ...agent, pid: 0, jobs: [], busy: false, waiting: [] });
+		saveAgent({ ...agent, pid: 0, jobs: [], team: [], busy: false, waiting: [] });
 	}
 
 	function deliver(ctx: ExtensionContext, me: Live) {
@@ -239,7 +293,7 @@ export default function steersman(pi: ExtensionAPI) {
 		const tell = (title: string, text: string) => ctx.ui.select(`${title} ${text}`, ["OK"]);
 		try {
 			const agent = loadAgent(of);
-			const c = agent && (await changesIn(agent.cwd));
+			const c = agent && (await changesIn(folderOf(agent)));
 			if (!agent || !c?.files) return void (await tell("No changes to review.", ""));
 			const done = await collectComments(ctx, `${nameOf(agent)} · ${describeChanges(c)}`, await diffOf(c));
 			if (!done) return;
@@ -327,6 +381,12 @@ export default function steersman(pi: ExtensionAPI) {
 	// A reviewer opened for one answer closes after it, unless the user has started using the chat.
 	pi.on("input", async () => {
 		once = false;
+		// A new request starts a new list; what still runs stays on it.
+		if (live?.agent.team) live.agent.team = live.agent.team.filter(h => h.state === "running");
+	});
+
+	pi.on("tool_result", async (event, ctx) => {
+		if (!event.isError) for (const file of changedFiles(event.toolName, event.input)) shared[EDITS]?.(resolve(ctx.cwd, file));
 	});
 
 	pi.on("agent_end", async (event, ctx) => {
@@ -376,7 +436,11 @@ export default function steersman(pi: ExtensionAPI) {
 		description: "Shows this chat's plan in the steersman pane",
 		async replace(phases) {
 			if (!live) return;
-			live.agent.plan = phasesOf(phases);
+			const next = phasesOf(phases);
+			const all = live.agent.plan.flatMap(p => p.tasks);
+			// omp clears a finished list by itself; it stays readable here until the next one.
+			if (!next.length && all.length && all.every(t => t.status === "completed")) return;
+			live.agent.plan = next;
 			saveAgent(live.agent);
 		},
 	});
@@ -388,9 +452,11 @@ export default function steersman(pi: ExtensionAPI) {
 			if (args.trim()) {
 				live.agent.projectDir = resolve(live.agent.cwd, args.trim().replace(/^"|"$/g, ""));
 				live.agent.project = findProject(live.agent);
+				const root = checkoutOf(live.agent.projectDir);
+				if (root) touch(live.agent, root);
 				saveAgent(live.agent);
 			}
-			ctx.ui.notify(`Project: ${projectOf(live.agent).name}`, "info");
+			ctx.ui.notify(`Project: ${projectOf(live.agent).name}. Working in ${folderOf(live.agent)}`, "info");
 		},
 	});
 
@@ -398,13 +464,22 @@ export default function steersman(pi: ExtensionAPI) {
 		name: "set_goal",
 		label: "Set goal",
 		description:
-			"Record this chat's end goal in one plain line for the user's overview pane. Call once the goal is clear, and again only when it changes.",
-		parameters: z.object({ goal: z.string().describe("The end goal, one plain line, under 100 characters") }),
+			"Record this chat's end goal, and the folder it is changing, for the user's overview pane. Call once the goal is clear, and again when either changes, for example when you move to another worktree.",
+		parameters: z.object({
+			goal: z.string().describe("The end goal, one plain line, under 100 characters"),
+			folder: z.string().optional().describe("Full path of the repository or worktree whose files you change"),
+		}),
 		async execute(_id, params) {
 			if (!live) return say("Only the main chat sets a goal.");
-			live.agent.goal = (params as { goal: string }).goal.replace(/\s+/g, " ").trim().slice(0, 160);
+			const p = params as { goal: string; folder?: string };
+			live.agent.goal = p.goal.replace(/\s+/g, " ").trim().slice(0, 160);
+			const root = p.folder && checkoutOf(resolve(live.agent.cwd, p.folder));
+			if (root) {
+				live.agent.work = root;
+				touch(live.agent, root);
+			}
 			saveAgent(live.agent);
-			return say(`Goal set: ${live.agent.goal}`);
+			return say(`Goal set: ${live.agent.goal}${p.folder && !root ? `. ${p.folder} is not in a git repository, so the pane cannot show its changes` : root ? `. Working in ${root}` : ""}`);
 		},
 	});
 
@@ -505,7 +580,7 @@ export default function steersman(pi: ExtensionAPI) {
 		description:
 			"Watch the open pull request of this folder's branch: you get a message when a check fails, someone reviews or comments, or it conflicts. Use after opening a pull request, or when the user asks. Never poll GitHub yourself for this.",
 		parameters: z.object({ on: z.boolean().describe("false stops watching") }),
-		async execute(_id, params, _signal, _onUpdate, ctx) {
+		async execute(_id, params) {
 			if (!live) return say("Only the main chat can watch a pull request.");
 			const id = live.agent.sessionId;
 			if (!(params as { on: boolean }).on) {
@@ -513,9 +588,10 @@ export default function steersman(pi: ExtensionAPI) {
 				return say("No longer watching.");
 			}
 			try {
-				const p = (await pullState(ctx.cwd))?.pull;
-				if (p?.state !== "OPEN") return say("This folder's branch has no open pull request.");
-				if (isWatching(id) !== p.url) watch(id, p.url);
+				const s = await pullState(folderOf(live.agent));
+				const p = s?.pull;
+				if (!s || p?.state !== "OPEN") return say(`The branch in ${folderOf(live.agent)} has no open pull request. If you work in another folder, name it with set_goal.`);
+				if (isWatching(id) !== p.url) watch(id, p.url, s.root);
 				return say(`Watching ${p.url}. You will get a message when something needs you; do not check it yourself.`);
 			} catch (e) {
 				return say(`Not watching: ${e instanceof Error ? e.message : e}`);

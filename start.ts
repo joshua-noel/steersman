@@ -5,7 +5,7 @@ import { existsSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { type Agent, allowed, box, handle, isPaused, findProject, LIMITS, listAgents, loadAgent, nameOf, repoRoot, saveAgent, send, withdraw } from "./bus.ts";
+import { type Agent, allowed, box, folderOf, handle, isPaused, findProject, LIMITS, listAgents, loadAgent, nameOf, projectOf, repoRoot, saveAgent, send, withdraw } from "./bus.ts";
 import { changesIn, describeChanges, diffOf } from "./changes.ts";
 
 export function findExe(name: string, fallbacks: string[] = []): string {
@@ -52,7 +52,8 @@ export async function startAgent(me: Agent, o: StartOptions, askUser: (question:
 	if (!existsSync(folder)) throw new Error(`No such folder: ${folder}`);
 
 	const agent: Agent = { sessionId: randomUUID(), kind: o.kind, pid: process.pid, rexBlock: null, cwd: folder, title: o.name, goal: o.task.replace(/\s+/g, " ").trim().slice(0, 100), plan: [], jobs: [], parent: me.sessionId, starting: true, updatedAt: 0 };
-	agent.project = findProject(agent);
+	// A reviewer works for the chat it reviews, wherever that chat was started.
+	agent.project = o.readOnly ? projectOf(me) : findProject(agent);
 	const no = await allowed(me, agent.project, askUser);
 	if (no) throw new Error(no);
 
@@ -93,7 +94,7 @@ export async function startAgent(me: Agent, o: StartOptions, askUser: (question:
 
 /** Opens omp's review screen on a chat's changes. What the user writes there goes to that chat (see extension.ts). */
 export async function openReview(of: Agent): Promise<string> {
-	const c = await changesIn(of.cwd);
+	const c = await changesIn(folderOf(of));
 	if (!c?.files) return "No changes to review.";
 	await openTab(`review ${nameOf(of)}`.slice(0, 40), c.root, [OMP(), ...ompArgs()], [`STEERSMAN_REVIEW=${of.sessionId}`]);
 	return "Review opened in a new tab.";
@@ -101,7 +102,7 @@ export async function openReview(of: Agent): Promise<string> {
 
 /** Has an agent of the other provider review a chat's changes. Its findings go to that chat. */
 export async function reviewByOther(of: Agent, byUser: boolean, askUser: (question: string) => Promise<boolean>): Promise<{ started: boolean; text: string }> {
-	const c = await changesIn(of.cwd);
+	const c = await changesIn(folderOf(of));
 	if (!c?.files) return { started: false, text: "No changes to review." };
 	const name = `review-${handle(of)}`.toLowerCase();
 	if (listAgents().some(a => a.title === name)) return { started: false, text: "A reviewer of this chat is still open. Close its tab first." };

@@ -1,7 +1,7 @@
 // Draws the pane. Pure: everything it shows comes in, lines of text go out.
-// Colours are the terminal's own, so light and dark themes both work. Colour marks state and nothing else;
-// the one exception is the usage bar, which keeps the Rex colours.
-import type { Job, LogEntry, Phase } from "./bus.ts";
+// The look is the user's choice: cards, state badges and the Rex logo's gradient. Plain text keeps the terminal's
+// own colour, so it stays readable on a light theme too.
+import type { Helper, Job, LogEntry, Phase } from "./bus.ts";
 import type { Changes } from "./changes.ts";
 import type { Pull } from "./pulls.ts";
 
@@ -19,6 +19,7 @@ export type Row = {
 	since?: number;
 	plan: Phase[];
 	jobs: Job[];
+	team: Helper[];
 	waitingFor: string[];
 	changes?: Changes;
 	pull?: Pull;
@@ -41,6 +42,8 @@ export type Screen = {
 	scroll: number;
 	limits: Limit[];
 	usageAt: number;
+	/** How full the 5 hour limit was, oldest first. */
+	history: number[];
 	paused: boolean;
 	messages: LogEntry[];
 	note: string;
@@ -54,11 +57,30 @@ export type Drawn = { lines: string[]; hits: Hit[]; /** The furthest the open vi
 const E = "\x1b[";
 const sgr = (on: number, off: number) => (s: string) => (s ? `${E}${on}m${s}${E}${off}m` : "");
 const bold = sgr(1, 22);
-const dim = sgr(2, 22);
-const red = sgr(31, 39);
-const green = sgr(32, 39);
-const yellow = sgr(33, 39);
-const cyan = sgr(36, 39);
+type RGB = [number, number, number];
+const CYAN: RGB = [60, 210, 255];
+const GREEN: RGB = [110, 220, 140];
+const AMBER: RGB = [255, 184, 77];
+const RED: RGB = [255, 95, 95];
+const GREY: RGB = [140, 145, 163];
+const FAINT: RGB = [74, 79, 99];
+const LIGHT: RGB = [222, 226, 238];
+const INK: RGB = [20, 22, 30];
+const fg = ([r, g, b]: RGB, s: string) => (s ? `${E}38;2;${r};${g};${b}m${s}${E}39m` : "");
+const bg = ([r, g, b]: RGB, s: string) => `${E}48;2;${r};${g};${b}m${s}${E}49m`;
+const dim = (s: string) => fg(GREY, s);
+const red = (s: string) => fg(RED, s);
+const green = (s: string) => fg(GREEN, s);
+const yellow = (s: string) => fg(AMBER, s);
+const cyan = (s: string) => fg(CYAN, s);
+/** The Rex logo: pink, purple, blue, cyan. */
+const REX: RGB[] = [[255, 80, 160], [190, 90, 255], [90, 150, 255], [60, 210, 255]];
+function brand(t: number): RGB {
+	const x = Math.max(0, Math.min(1, t)) * (REX.length - 1);
+	const k = Math.min(REX.length - 2, Math.floor(x));
+	return REX[k].map((v, n) => Math.round(v + (REX[k + 1][n] - v) * (x - k))) as RGB;
+}
+const gradient = (s: string) => [...s].map((c, i, all) => fg(brand(i / Math.max(1, all.length - 1)), c)).join("");
 
 const strip = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, "");
 // Terminal cell width: emoji and wide CJK take two cells, joiners and variation selectors none.
@@ -87,11 +109,6 @@ export function cut(s: string, w: number): string {
 	return `${out}…${E}0m`;
 }
 const pad = (s: string, w: number) => s + " ".repeat(Math.max(0, w - width(s)));
-/** Left text gives way; the right stays whole while it leaves the left at least half. */
-function spread(left: string, right: string, w: number): string {
-	const r = right ? cut(right, Math.floor(w / 2)) : "";
-	return r ? `${pad(cut(left, w - width(r) - 2), w - width(r))}${r}` : cut(left, w);
-}
 export function wrap(s: string, w: number): string[] {
 	const out: string[] = [];
 	let line = "";
@@ -118,7 +135,7 @@ export function wrap(s: string, w: number): string[] {
 
 function duration(ms: number): string {
 	const m = Math.max(0, Math.floor(ms / 60_000));
-	if (m < 1) return "now";
+	if (m < 1) return "under 1m";
 	if (m < 60) return `${m}m`;
 	if (m < 24 * 60) return `${Math.floor(m / 60)}h ${m % 60}m`;
 	return `${Math.floor(m / 1440)}d ${Math.floor((m % 1440) / 60)}h`;
@@ -141,7 +158,28 @@ function mark(r: Row, s: Screen): string {
 			return dim("○");
 	}
 }
-const stateWords = (r: Row): string => ({ blocked: `needs you${r.ask ? `: ${r.ask}` : ""}`, error: "failed", done: "done", working: "working", idle: "idle" })[r.state];
+const LOOK: Record<State, { color: RGB; label: string }> = {
+	blocked: { color: AMBER, label: "NEEDS YOU" },
+	error: { color: RED, label: "FAILED" },
+	done: { color: GREEN, label: "DONE" },
+	working: { color: CYAN, label: "WORKING" },
+	idle: { color: GREY, label: "IDLE" },
+};
+function badge(r: Row, w: number): string {
+	const { color, label } = LOOK[r.state];
+	return bg(color, fg(INK, bold(` ${label}${r.ask && w >= 60 ? ` · ${r.ask.toUpperCase()}` : ""} `)));
+}
+
+/** A rounded box, exactly w wide. The title and a badge sit in its top edge. */
+function box(lines: string[], w: number, edge: RGB | "brand", title = "", right = ""): string[] {
+	const paint = (s: string, at: number) => fg(edge === "brand" ? brand(at) : edge, s);
+	const line = (n: number) => (edge === "brand" ? gradient("─".repeat(n)) : fg(edge, "─".repeat(n)));
+	const inner = w - 4;
+	const r = right ? ` ${right} ` : "";
+	const name = title ? ` ${cut(title, Math.max(1, w - 6 - width(r)))} ` : "";
+	const top = `${paint("╭─", 0)}${name}${line(Math.max(0, w - 3 - width(name) - width(r)))}${r}${paint("╮", 1)}`;
+	return [top, ...lines.map(l => `${paint("│", 0)} ${pad(cut(l, inner), inner)} ${paint("│", 1)}`), `${paint("╰", 0)}${line(w - 2)}${paint("╯", 1)}`];
+}
 
 /** The one thing that matters most about a pull request right now. */
 export function pullWord(p: Pull): { text: string; tone: "bad" | "good" | "" } {
@@ -162,71 +200,107 @@ function pullTag(p: Pull, short = false): string {
 
 const FINISHED: Record<string, true> = { completed: true, done: true };
 const ACTIVE: Record<string, true> = { in_progress: true, active: true };
+/** Agents by name; commands only counted, since their text means little at a glance. */
+function running(jobs: Job[]): string {
+	const agents = jobs.filter(j => j.kind === "task").map(jobText);
+	const commands = jobs.length - agents.length;
+	return [...agents, commands ? `${commands} command${commands === 1 ? "" : "s"} running` : ""].filter(Boolean).join("  ·  ");
+}
 const jobText = (j: Job) => `${j.label.split("\n")[0]}${j.percent != null ? ` ${j.percent}%` : ""}`;
 
-/** What the chat is doing or asking, in one line. */
-function gist(r: Row): string {
-	if ((r.state === "blocked" || r.state === "error") && r.msg) return r.msg;
-	if (r.waitingFor.length) return `waiting for ${r.waitingFor.join(", ")}`;
-	const all = r.plan.flatMap(p => p.tasks);
-	const at = all.find(t => ACTIVE[t.status])?.content;
-	const count = all.length && r.state === "working" ? `${all.filter(t => FINISHED[t.status]).length}/${all.length} ` : "";
-	if (r.state === "working") return `${count}${at ?? r.jobs.map(jobText).join(", ")}`.trim() || r.msg || r.goal;
-	return r.goal || r.msg || "";
+/** Which agent and project, how long it has needed the user, and who it is waiting for. */
+const origin = (r: Row, s: Screen) => [r.kind === "codex" ? "Codex" : "omp", r.project, r.state === "blocked" && r.since ? `waiting ${duration(s.now - r.since)}` : "", r.waitingFor.length ? `waiting for ${r.waitingFor.join(", ")}` : ""].filter(Boolean).join(" · ");
+/** The plan without what was given up. */
+const steps = (r: Row) => r.plan.flatMap(p => p.tasks).filter(t => t.status !== "abandoned");
+/** How far the plan is, or the subagents when there is no plan. */
+function progress(r: Row, w: number): string {
+	const all = steps(r);
+	const [done, total, what] = all.length ? [all.filter(t => FINISHED[t.status]).length, all.length, "steps"] : [r.team.filter(h => h.state !== "running").length, r.team.length, "agents"];
+	return total ? cut(`${bar(done / total, Math.min(16, Math.max(6, Math.floor(w / 4))), false)} ${done}/${total} ${dim(what)}`, w) : "";
 }
-const place = (r: Row) => [r.kind === "codex" ? "Codex" : "", r.project].filter(Boolean).join(" · ");
+function helperLine(h: Helper, s: Screen, w: number): string {
+	const sign = h.state === "running" ? cyan(spin(s)) : h.state === "done" ? green("✓") : red("✗");
+	const name = h.state === "running" ? h.id : dim(h.id);
+	return cut(`${sign} ${name}${h.percent != null && h.state === "running" ? cyan(` ${h.percent}%`) : ""}${h.what ? dim(`  ${h.what}`) : ""}`, w);
+}
+function stepLine(t: Phase["tasks"][number], s: Screen, w: number): string {
+	return cut(FINISHED[t.status] ? `${green("✓")} ${dim(t.content)}` : ACTIVE[t.status] ? `${cyan(spin(s))} ${bold(t.content)}` : `${dim("○")} ${t.content}`, w);
+}
+/** The part of the plan around the step being worked on, and the subagents, for a card. */
+function checklist(r: Row, s: Screen, w: number): string[] {
+	const out: string[] = [];
+	const all = steps(r);
+	if (r.state !== "idle" && r.state !== "done" && all.some(t => !FINISHED[t.status])) {
+		const active = all.findIndex(t => ACTIVE[t.status]);
+		const at = active < 0 ? all.findIndex(t => !FINISHED[t.status]) : active;
+		const from = Math.max(0, Math.min(at - 1, all.length - 4));
+		out.push(...all.slice(from, from + 4).map(t => stepLine(t, s, w)));
+		const after = all.slice(from + 4).filter(t => !FINISHED[t.status]).length;
+		if (after > 0) out.push(dim(`  ${after} more to do`));
+	}
+	const team = r.team.toSorted((a, b) => Number(b.state === "running") - Number(a.state === "running") || b.at - a.at);
+	if (team.some(h => h.state === "running")) {
+		if (all.length) out.push(dim(`${team.filter(h => h.state !== "running").length} of ${team.length} agents finished`));
+		out.push(...team.slice(0, 4).map(h => helperLine(h, s, w)));
+		if (team.length > 4) out.push(dim(`  ${team.length - 4} more`));
+	}
+	return out;
+}
+const changed = (c: Changes) => `${c.files} file${c.files === 1 ? "" : "s"} ${green(`+${c.added}`)} ${red(`-${c.removed}`)}`;
 
-const GROUPS: { name: string; states: State[] }[] = [
-	{ name: "Needs you", states: ["blocked", "error"] },
-	{ name: "Done", states: ["done"] },
-	{ name: "Working", states: ["working"] },
-	{ name: "Quiet", states: ["idle"] },
-];
-/** Longest waiting first where the user is needed. Elsewhere a fixed order, so rows do not jump while they are read. */
-export function inOrder(rows: Row[]): Row[] {
-	return GROUPS.flatMap(g =>
-		rows
-			.filter(r => g.states.includes(r.state))
-			.sort((a, b) => (g.name === "Needs you" ? (a.since ?? 0) - (b.since ?? 0) : 0) || a.id.localeCompare(b.id)),
-	);
-}
+const ORDER: Record<State, number> = { blocked: 0, error: 1, working: 2, done: 3, idle: 4 };
+/** Longest waiting first where the user is needed. Elsewhere a fixed order, so cards do not jump while they are read. */
+export const inOrder = (rows: Row[]): Row[] => rows.toSorted((a, b) => ORDER[a.state] - ORDER[b.state] || (a.state === "blocked" ? (a.since ?? 0) - (b.since ?? 0) : 0) || a.id.localeCompare(b.id));
 
 // ───────────────────────── views ─────────────────────────
-type Line = { text: string; id?: string };
-
-function rowLines(r: Row, s: Screen, w: number): Line[] {
-	const on = r.id === s.selected;
-	const head = `${on ? bold("›") : " "} ${mark(r, s)} `;
-	const name = on ? bold(r.title) : r.title;
-	const tag = r.pull ? pullTag(r.pull, w < 60) : "";
+function card(r: Row, s: Screen, w: number): string[] {
 	const inner = w - 4;
-	if (r.state === "idle") return [{ id: r.id, text: `${head}${spread(name, [w >= 60 ? dim(place(r)) : "", tag].filter(Boolean).join("  "), inner)}` }];
-	const right = [w >= 60 ? dim(place(r)) : "", tag].filter(Boolean).join("  ");
-	return [
-		{ id: r.id, text: `${head}${spread(name, r.since ? dim(duration(s.now - r.since)) : "", inner)}` },
-		{ id: r.id, text: `    ${spread(dim(gist(r)), right, inner)}` },
-	];
+	const on = r.id === s.selected;
+	const lines = [dim(cut(origin(r, s), inner))];
+	if ((r.state === "blocked" || r.state === "error") && r.msg) lines.push(fg(LOOK[r.state].color, cut(r.msg, inner)));
+	else if (r.goal) lines.push(cut(r.goal, inner));
+	if (progress(r, inner)) lines.push(progress(r, inner), ...checklist(r, s, inner));
+	const work = [r.changes?.files ? changed(r.changes) : "", r.pull ? pullTag(r.pull, w < 60) : ""].filter(Boolean).join(dim("  ·  "));
+	if (work) lines.push(work);
+	if (r.jobs.length) lines.push(`${cyan(spin(s))} ${cyan(cut(running(r.jobs), inner - 2))}`);
+	return box(lines, w, on ? "brand" : FAINT, `${mark(r, s)} ${on ? bold(r.title) : r.title}`, badge(r, w));
 }
 
-function listLines(s: Screen, w: number, h: number): Line[] {
-	const out: Line[] = [];
-	for (const g of GROUPS) {
-		const rows = inOrder(s.rows).filter(r => g.states.includes(r.state));
-		if (!rows.length) continue;
-		if (out.length) out.push({ text: "" });
-		out.push({ text: `${bold(g.name)} ${dim(String(rows.length))}` });
-		for (const r of rows) out.push(...rowLines(r, s, w));
+/** From this width cards stand in two columns. */
+const TWO = 118;
+/** How far up or down moves when cards stand side by side. */
+export const columns = (w: number) => (w >= TWO ? 2 : 1);
+function cards(s: Screen, h: number): { lines: string[]; hits: Hit[] } {
+	const rows = inOrder(s.rows);
+	if (!rows.length) return { lines: box(wrap("Start omp in any Rex pane and it appears here. A chat that was open before Steersman was installed appears after a restart.", s.w - 4).map(dim), s.w, FAINT, bold("No open chats")).slice(0, h), hits: [] };
+	const cols = columns(s.w);
+	const w = Math.floor((s.w - (cols - 1)) / cols);
+	const all: string[] = [];
+	const hits: Hit[] = [];
+	const tops: number[] = [];
+	let chosen = 0;
+	for (let i = 0; i < rows.length; i += cols) {
+		const side = rows.slice(i, i + cols).map(r => card(r, s, w));
+		if (rows.slice(i, i + cols).some(r => r.id === s.selected)) chosen = tops.length;
+		tops.push(all.length);
+		const tall = Math.max(...side.map(c => c.length));
+		for (let y = 0; y < tall; y++) {
+			all.push(side.map(c => pad(c[y] ?? "", w)).join(" "));
+			side.forEach((c, k) => y < c.length && hits.push({ x1: k * (w + 1) + 1, x2: k * (w + 1) + w, y: all.length, id: rows[i + k].id }));
+		}
 	}
-	if (!out.length) return wrap("No open chats. Start omp in any Rex pane and it appears here. A chat that was open before Steersman was installed appears after a restart.", w).map(text => ({ text: dim(text) }));
-	if (out.length <= h || h < 3) return out.slice(0, h);
-	// Keep the selected chat, and its heading if possible, on the screen.
-	const last = out.findLastIndex(l => l.id === s.selected);
-	const from = Math.max(0, Math.min(out.length - h, last - h + 3));
-	const shown = out.slice(from, from + h);
-	const count = (lines: Line[]) => new Set(lines.flatMap(l => (l.id ? [l.id] : []))).size;
-	if (from) shown[0] = { text: dim(`↑ ${count(out.slice(0, from + 1))} more`) };
-	if (from + h < out.length) shown[h - 1] = { text: dim(`↓ ${count(out.slice(from + h - 1))} more`) };
-	return shown;
+	if (all.length <= h || h < 3) return { lines: all.slice(0, h), hits: hits.filter(x => x.y <= h) };
+	// Keep the whole chosen card on the screen, with a line above and below for what is hidden.
+	const end = tops[chosen + 1] ?? all.length;
+	// Start at a card's top edge, so no card is cut in half above.
+	const first = end + 1 <= h ? 0 : (tops.slice(0, chosen + 1).find(y => y > 0 && end + 2 - y <= h) ?? tops[chosen]);
+	const from = Math.max(0, first - 1);
+	const lines = all.slice(from, from + h);
+	const kept = hits.map(x => ({ ...x, y: x.y - from })).filter(x => x.y > (from ? 1 : 0) && x.y < (from + h < all.length ? h : h + 1));
+	const hidden = (after: boolean) => rows.filter((r, i) => !kept.some(x => x.id === r.id) && (after ? Math.floor(i / cols) > chosen : Math.floor(i / cols) < chosen)).length;
+	if (from) lines[0] = dim(`  ↑ ${hidden(false) || "a bit"} more`);
+	if (from + h < all.length) lines[h - 1] = dim(`  ↓ ${hidden(true) || "a bit"} more`);
+	return { lines, hits: kept };
 }
 
 function messageLines(entries: LogEntry[], s: Screen, w: number): string[] {
@@ -255,63 +329,68 @@ function pullLines(r: Row, w: number): string[] {
 
 /** Everything about one chat, as long as it needs to be. */
 export function detailLines(r: Row | undefined, s: Screen, w: number): string[] {
-	if (!r) return wrap(s.only ? "The chat beside this pane has not reported yet. Restart omp there, or press Tab for all chats." : "That chat has closed.", w).map(dim);
-	const out: string[] = [];
-	const section = (name: string, lines: string[]) => {
-		if (lines.length) out.push("", bold(name), ...lines);
-	};
-	out.push(...wrap(r.title, w - 2).map((l, i) => `${i ? " " : mark(r, s)} ${bold(l)}`));
-	out.push(dim(cut(`  ${[stateWords(r), r.kind === "codex" ? "Codex" : "omp", r.project].filter(Boolean).join(" · ")}`, w)));
-	if (r.goal) out.push("", ...wrap(r.goal, w));
-	if (r.state === "blocked" || r.state === "error") section(r.state === "error" ? "What went wrong" : "It asks", r.msg ? wrap(r.msg, w) : []);
-	if (r.waitingFor.length) section("Waiting for", r.waitingFor.map(n => cut(n, w)));
-	const c = r.changes;
-	if (c?.files) section("Changes", [cut(`${c.files} file${c.files === 1 ? "" : "s"}  ${green(`+${c.added}`)} ${red(`-${c.removed}`)}  ${dim(`on ${c.branch}`)}`, w)]);
-	section("Pull request", pullLines(r, w));
+	if (!r) return box(wrap(s.only ? "The chat beside this pane has not reported yet. Restart omp there, or press Tab for all chats." : "That chat has closed.", w - 4).map(dim), w, FAINT, bold("Chat"));
+	const inner = w - 4;
+	const head = [...(width(r.title) > inner - 26 ? wrap(r.title, inner).map(bold) : []), ...wrap(origin(r, s), inner).map(dim)];
+	if (r.goal) head.push(...wrap(r.goal, inner).map(bold));
+	if (r.msg && r.msg !== r.goal) head.push("", ...wrap(r.msg, inner).map(l => (r.state === "blocked" || r.state === "error" ? fg(LOOK[r.state].color, l) : dim(l))));
+	if (progress(r, inner)) head.push("", progress(r, inner));
+	if (r.changes?.files) head.push("", `${changed(r.changes)} ${dim(`on ${r.changes.branch}`)}`);
+	const out = box(head, w, "brand", `${mark(r, s)} ${bold(r.title)}`, badge(r, w));
+	if (r.pull) out.push(...box(pullLines(r, inner), w, FAINT, bold(gradient("Pull request"))));
 
 	const plan: string[] = [];
-	for (const p of r.plan) {
-		if (p.name && r.plan.length > 1) plan.push(cut(`${p.name} ${dim(`${p.tasks.filter(t => FINISHED[t.status]).length}/${p.tasks.length}`)}`, w));
-		for (const t of p.tasks) {
-			if (FINISHED[t.status]) plan.push(cut(`  ${green("✓")} ${dim(t.content)}`, w));
-			else if (ACTIVE[t.status]) plan.push(...wrap(t.content, w - 4).map((l, i) => `  ${i ? " " : cyan(spin(s))} ${bold(l)}`));
-			else plan.push(cut(`  ${dim("○")} ${t.content}`, w));
-		}
-	}
-	section("Plan", plan);
-	section("Running", r.jobs.map(j => cut(`  ${cyan(spin(s))} ${jobText(j)}`, w)));
-	section("Messages", messageLines(r.messages.slice(-10), s, w));
+	r.plan.forEach((p, i) => {
+		if (i) plan.push("");
+		if (p.name) plan.push(`${fg(brand(i / Math.max(1, r.plan.length - 1)), bold(cut(p.name, inner - 8)))} ${dim(`${p.tasks.filter(t => FINISHED[t.status]).length}/${p.tasks.filter(t => t.status !== "abandoned").length}`)}`);
+		p.tasks.forEach((t, k) => {
+			const last = k === p.tasks.length - 1;
+			const rail = fg(FAINT, last ? "└─" : "├─");
+			if (FINISHED[t.status]) plan.push(cut(`${rail} ${green("✓")} ${dim(t.content)}`, inner));
+			else if (ACTIVE[t.status]) plan.push(...wrap(t.content, inner - 5).map((l, n) => `${n ? fg(FAINT, last ? "  " : "│ ") : rail} ${n ? " " : cyan(spin(s))} ${bold(l)}`));
+			else plan.push(cut(t.status === "abandoned" ? `${rail} ${dim(`– ${t.content}`)}` : `${rail} ${dim("○")} ${t.content}`, inner));
+		});
+	});
+	if (r.jobs.length) plan.push(...(plan.length ? ["", dim("Running")] : []), ...r.jobs.map(j => cut(`${cyan(spin(s))} ${cyan(jobText(j))}`, inner)));
+	if (plan.length) out.push(...box(plan, w, FAINT, bold(gradient(r.plan.length ? "Plan" : "Running"))));
+	if (r.team.length) out.push(...box(r.team.map(h => helperLine(h, s, inner - 8)).map((l, i) => `${pad(l, inner - 8)}${dim(duration((r.team[i].endedAt ?? s.now) - r.team[i].at).padStart(8))}`), w, FAINT, bold(gradient("Agents"))));
+	if (r.messages.length) out.push(...box(messageLines(r.messages.slice(-10), s, inner), w, FAINT, bold(gradient("Messages"))));
 	return out;
 }
 
-const NAMES: Record<string, string> = { "anthropic:5h": "5 hours", "anthropic:7d": "Week", "anthropic:7d:fable": "Fable" };
-const REX = [[240, 70, 150], [190, 90, 255], [90, 150, 255], [60, 210, 255]];
-function bar(frac: number, w: number): string {
+const NAMES: Record<string, string> = { "anthropic:5h": "5 hours", "anthropic:7d": "Week", "anthropic:7d:fable": "Fable week" };
+/** A heavy line in the Rex colours for the used part, a faint one for the rest. */
+function bar(frac: number, w: number, warn = frac >= 0.8): string {
 	const filled = Math.round(Math.max(0, Math.min(1, frac)) * w);
-	const rest = dim("─".repeat(w - filled));
-	if (frac >= 0.8) return (frac >= 0.9 ? red : yellow)("━".repeat(filled)) + rest;
 	let out = "";
-	for (let i = 0; i < filled; i++) {
-		const x = (i / Math.max(1, w - 1)) * (REX.length - 1);
-		const k = Math.min(REX.length - 2, Math.floor(x));
-		const [r, g, b] = REX[k].map((v, n) => Math.round(v + (REX[k + 1][n] - v) * (x - k)));
-		out += `${E}38;2;${r};${g};${b}m━`;
-	}
-	return `${out}${filled ? `${E}39m` : ""}${rest}`;
+	for (let i = 0; i < filled; i++) out += fg(warn ? (frac >= 0.9 ? RED : AMBER) : brand(i / Math.max(1, w - 1)), "━");
+	return out + fg(FAINT, "─".repeat(w - filled));
 }
-function usageLines(s: Screen, w: number): string[] {
-	if (!s.limits.length) return [dim("Reading Claude usage…")];
-	const cols = Math.max(1, Math.min(s.limits.length, Math.floor((w + 3) / 34)));
-	const each = Math.floor((w - 3 * (cols - 1)) / cols);
-	const one = s.limits.map(l => {
+function spark(values: number[], w: number): string {
+	const v = values.length <= w ? values : Array.from({ length: w }, (_, i) => values[Math.floor(((i + 1) * values.length) / w) - 1]);
+	// Against its own peak, so the shape shows at low usage too; the bar above has the real level.
+	const top = Math.max(0.05, ...v);
+	return v.map((x, i) => fg(brand(i / Math.max(1, v.length - 1)), "▁▂▃▄▅▆▇█"[Math.max(0, Math.min(7, Math.floor((x / top) * 7.99)))])).join("");
+}
+function usagePanel(s: Screen, w: number): string[] {
+	if (!s.limits.length) return box([dim("Reading Claude usage…")], w, "brand", bold(gradient("Usage")));
+	const inner = w - 4;
+	const name = 11;
+	const long = Math.max(4, inner - name - 14);
+	const lines = s.limits.map(l => {
 		const pct = `${Math.round(l.used * 100)}%`.padStart(4);
-		return `${pad(NAMES[l.id] ?? l.id, 8)}${bar(l.used, Math.max(4, each - 21))} ${l.used >= 0.9 ? red(pct) : l.used >= 0.8 ? yellow(pct) : pct} ${dim(pad(l.resetsAt ? duration(l.resetsAt - s.now) : "", 7))}`;
+		return `${pad(NAMES[l.id] ?? l.id, name)}${bar(l.used, long)} ${l.used >= 0.9 ? red(bold(pct)) : l.used >= 0.8 ? yellow(bold(pct)) : pct} ${dim(l.resetsAt ? duration(l.resetsAt - s.now) : "")}`;
 	});
-	const out: string[] = [];
-	for (let i = 0; i < one.length; i += cols) out.push(cut(one.slice(i, i + cols).join("   "), w));
+	if (s.history.length > 1 && s.h >= 24) lines.push(`${dim(pad("last 5 h", name))}${spark(s.history, long)}`);
 	const old = s.now - s.usageAt;
-	if (old > 5 * 60_000) out.push(yellow(cut(`Usage was read ${duration(old)} ago`, w)));
-	return out;
+	return box(lines, w, "brand", bold(gradient("Usage")), old > 5 * 60_000 ? yellow(`read ${duration(old)} ago`) : "");
+}
+function header(s: Screen, w: number): string {
+	const n = (state: State) => s.rows.filter(r => r.state === state).length;
+	const parts = [dim(`${s.rows.length} chat${s.rows.length === 1 ? "" : "s"}`), n("working") ? cyan(`${n("working")} working`) : "", n("blocked") ? yellow(`${n("blocked")} need${n("blocked") === 1 ? "s" : ""} you`) : "", dim(new Date(s.now).toTimeString().slice(0, 5))].filter(Boolean);
+	const left = bold(gradient("◆ steersman"));
+	while (parts.length > 1 && width(left) + 2 + width(parts.join(" · ")) > w) parts.shift();
+	return cut(`${pad(left, w - width(parts.join(" · ")))}${parts.join(fg(FAINT, " · "))}`, w);
 }
 
 /** What `p` would do now. */
@@ -324,7 +403,7 @@ export function pullStep(r: Row): string | undefined {
 }
 
 export const KEYS: [string, string][] = [
-	["↑ ↓", "choose a chat, or scroll"],
+	["Arrows", "choose a chat, or scroll"],
 	["Enter", "go to the chat"],
 	["Space", "details of the chat, and back"],
 	["n", "go to the chat waiting longest for you"],
@@ -342,14 +421,14 @@ export const KEYS: [string, string][] = [
 	["q", "close this pane"],
 ];
 
-function footer(s: Screen, w: number, row: Row | undefined, split: boolean): { text: string; hits: Hit[] } {
+function footer(s: Screen, w: number, row: Row | undefined): { text: string; hits: Hit[] } {
 	const keys: [string, string, string][] = [];
 	if (s.view === "keys" || s.view === "messages") keys.push(["Esc", "back", "\x1b"]);
 	else {
 		if (row && !s.only) keys.push(["Enter", "go", "\r"]);
-		if (s.view === "list" && row && !split) keys.push(["Space", "details", " "]);
+		if (s.view === "list" && row && !s.only) keys.push(["Space", "details", " "]);
 		if (s.view === "details" && !s.only) keys.push(["Esc", "back", "\x1b"]);
-		if (s.view === "details" || split) {
+		if (s.view === "details" || s.only) {
 			if (row?.changes?.files) keys.push(["r", "review", "r"]);
 			const step = row && pullStep(row);
 			if (step) keys.push(["p", step, "p"]);
@@ -358,48 +437,45 @@ function footer(s: Screen, w: number, row: Row | undefined, split: boolean): { t
 	}
 	// The way to every other key always fits.
 	const last: [string, string, string] = ["?", "keys", "?"];
-	const len = (k: [string, string, string]) => width(k[0]) + 1 + width(k[1]);
-	while (keys.length && keys.reduce((n, k) => n + len(k) + 3, 0) + len(last) > w) keys.pop();
+	const len = (k: [string, string, string]) => width(k[0]) + 3 + width(k[1]);
+	while (keys.length && keys.reduce((n, k) => n + len(k) + 2, 0) + len(last) > w) keys.pop();
 	if (s.view !== "keys") keys.push(last);
 	const hits: Hit[] = [];
 	let text = "";
 	for (const k of keys) {
-		if (text) text += "   ";
+		if (text) text += "  ";
 		const x = width(text) + 1;
-		text += `${bold(k[0])} ${dim(k[1])}`;
+		text += `${bg(FAINT, fg(LIGHT, ` ${k[0]} `))} ${dim(k[1])}`;
 		hits.push({ x1: x, x2: x + len(k) - 1, y: 0, key: k[2] });
 	}
 	return { text, hits };
 }
 
-/** The only box on the screen: it asks before anything leaves this PC or is deleted. */
+/** Asks before anything leaves this PC or is deleted. */
 function confirmLines(c: NonNullable<Screen["confirm"]>, w: number, h: number): { lines: string[]; hits: Hit[]; maxScroll: number; room: number } {
 	const inner = Math.min(w, 90) - 4;
-	const edge = (l: string) => `│ ${pad(l, inner)} │`;
 	const body = c.lines.flatMap(l => (l.startsWith("  ") ? wrap(l, inner - 4).map(x => dim(`    ${x}`)) : wrap(l, inner - 2).map((x, i) => (i ? `  ${x}` : `• ${x}`))));
-	const all = [...wrap(c.title, inner).map(bold), ...body];
+	const all = [...wrap(c.title, inner).map(l => bold(gradient(l))), ...body];
 	const room = Math.max(1, h - 4);
 	const maxScroll = Math.max(0, all.length - room);
 	const from = Math.min(c.scroll, maxScroll);
 	const text = all.slice(from, from + room);
 	const read = c.read || from >= maxScroll;
-	const lines = [`╭${"─".repeat(inner + 2)}╮`, ...text.map(edge), edge(""), edge(cut(read ? `${bold("y")} yes   ${bold("Esc")} no${maxScroll ? dim("   ↑↓ scroll") : ""}` : `${bold("↓")} read on   ${bold("Esc")} no`, inner)), `╰${"─".repeat(inner + 2)}╯`];
+	const key = (k: string, what: string) => `${bg(FAINT, fg(LIGHT, ` ${k} `))} ${what}`;
+	const lines = box([...text, "", read ? `${key("y", "yes")}  ${key("Esc", "no")}${maxScroll ? dim("   ↑↓ scroll") : ""}` : `${key("↓", "read on")}  ${key("Esc", "no")}`], inner + 4, "brand");
 	const y = lines.length - 1;
-	return { lines, maxScroll, room, hits: read ? [{ x1: 3, x2: 7, y, key: "y" }, { x1: 11, x2: 16, y, key: "\x1b" }] : [{ x1: 3, x2: 11, y, key: "\x1b[B" }, { x1: 15, x2: 20, y, key: "\x1b" }] };
+	return { lines, maxScroll, room, hits: read ? [{ x1: 3, x2: 9, y, key: "y" }, { x1: 12, x2: 19, y, key: "\x1b" }] : [{ x1: 3, x2: 13, y, key: "\x1b[B" }, { x1: 16, x2: 23, y, key: "\x1b" }] };
 }
-
-/** From this width the details stand beside the list. */
-export const SPLIT = 110;
 
 export function draw(s: Screen): Drawn {
 	const w = s.w;
 	const row = s.rows.find(r => r.id === s.selected);
-	const split = w >= SPLIT && s.view === "list" && !s.only;
 	const hits: Hit[] = [];
-	const usage = usageLines(s, w);
-	const top = [...(s.h < 16 ? usage.slice(0, 1) : usage), ...(s.paused ? [yellow(cut("Messages between agents are stopped. Press s to allow them.", w))] : []), ""];
+	// On a very short pane the chats matter more than the usage.
+	const usage = s.h >= 18 ? usagePanel(s, w) : [];
+	const top = [header(s, w), ...usage, ...(s.paused ? [yellow(cut("Messages between agents are stopped. Press s to allow them.", w))] : [])];
 
-	const foot = footer(s, w, row, split);
+	const foot = footer(s, w, row);
 	let bottom = [s.note ? "" : foot.text];
 	if (s.note) bottom = wrap(s.note, w).slice(0, 4);
 	let bottomHits = s.note ? [] : foot.hits.map(k => ({ ...k, y: 1 }));
@@ -425,21 +501,16 @@ export function draw(s: Screen): Drawn {
 		return shown;
 	};
 	const view = s.only && s.view === "list" ? "details" : s.view;
-	if (view === "keys") body = scrolled([bold("Keys"), "", ...KEYS.map(([k, what]) => (k ? `${bold(pad(k, 7))}${dim(cut(what, w - 7))}` : ""))], w);
-	else if (view === "messages") body = scrolled([bold("Messages between agents"), "", ...(s.messages.length ? messageLines(s.messages.toReversed(), s, w) : wrap("None yet. Ask a chat to work with another one, or to start a Codex or omp agent.", w).map(dim))], w);
+	if (view === "keys") body = scrolled(box(KEYS.map(([k, what]) => (k ? `${bold(pad(k, 7))}${dim(cut(what, w - 11))}` : "")), w, FAINT, bold(gradient("Keys"))), w);
+	else if (view === "messages") body = scrolled(box(s.messages.length ? messageLines(s.messages.toReversed(), s, w - 4) : wrap("None yet. Ask a chat to work with another one, or to start a Codex or omp agent.", w - 4).map(dim), w, FAINT, bold(gradient("Messages between agents"))), w);
 	else if (view === "details") body = scrolled(detailLines(row, s, w), w);
 	else {
-		const left = split ? Math.min(60, Math.floor(w * 0.45)) : w;
-		const list = listLines(s, left, room);
-		list.forEach((l, i) => l.id && hits.push({ x1: 1, x2: left, y: top.length + i + 1, id: l.id }));
-		body = list.map(l => l.text);
-		if (split && row) {
-			const side = scrolled(detailLines(row, s, w - left - 3), w - left - 3);
-			body = Array.from({ length: Math.max(body.length, room) }, (_, i) => `${pad(body[i] ?? "", left)} ${dim("│")} ${side[i] ?? ""}`);
-		}
+		const list = cards(s, room);
+		body = list.lines;
+		for (const x of list.hits) hits.push({ ...x, y: top.length + x.y });
 	}
 	while (body.length < room) body.push("");
-	const lines = [...[...top, ...body.slice(0, room), ""].slice(0, s.h - bottom.length), ...bottom];
+	const lines = [...[...top, ...body.slice(0, room), ""].slice(0, s.h - bottom.length), ...bottom].map(l => cut(l, w));
 	const start = lines.length - bottom.length;
 	for (const k of bottomHits) hits.push({ ...k, y: start + k.y });
 	return { lines, hits, maxScroll, confirmScroll, confirmRoom };

@@ -25,7 +25,7 @@ function fakeOmp(t: TestContext, id: string) {
 	t.mock.timers.enable({ apis: ["setInterval", "Date"], now: Date.now() });
 	const on = new Map<string, Handler[]>();
 	const tools = new Map<string, Tool>();
-	const o = { idle: true, session: id, jobs: [] as string[], sent: [] as string[], aborted: 0, cancelled: [] as string[], closed: 0, later: async () => {}, shown: [] as string[], reviews: [] as unknown[], asked: [] as string[][], picks: [] as string[] };
+	const o = { idle: true, session: id, jobs: [] as string[], recent: [] as object[], sent: [] as string[], aborted: 0, cancelled: [] as string[], closed: 0, later: async () => {}, shown: [] as string[], reviews: [] as unknown[], asked: [] as string[][], picks: [] as string[] };
 	const any = (): unknown => new Proxy(() => any(), { get: () => any() });
 	steersman({
 		zod: any(),
@@ -57,7 +57,7 @@ function fakeOmp(t: TestContext, id: string) {
 		hasPendingMessages: () => false,
 		abort: () => o.aborted++,
 		shutdown: () => o.closed++,
-		getAsyncJobSnapshot: () => ({ running: o.jobs.map(j => ({ id: j, label: j })) }),
+		getAsyncJobSnapshot: () => ({ running: o.jobs.map(j => ({ id: j, label: j, type: "task", status: "running", intent: `Doing ${j}`, startTime: 1 })), recent: o.recent }),
 		cancelAsyncJob: (j: string) => o.cancelled.push(j),
 	};
 	const emit = async (type: string, event: Record<string, unknown> = {}) => {
@@ -305,6 +305,60 @@ test("the review screen: Esc loses nothing, a big change comes in parts, and all
 	const gone = await run([line, file], ["OK"]);
 	assert.deepEqual(gone.asked, [["OK"]], "the user is told where the comments are");
 	assert.match(bus.takeFromUser(author.sessionId) ?? "", /why x/);
+});
+
+test("subagents stay on the list when they finish, until the user asks for something new", async t => {
+	const chat = fakeOmp(t, "chat-team-01");
+	await chat.emit("session_start");
+	const team = () => bus.loadAgent("chat-team-01")?.team?.map(h => `${h.id} ${h.state}`);
+	chat.o.recent = [{ id: "Before", type: "task", status: "completed" }];
+	chat.o.jobs = ["One", "Two", "Three"];
+	chat.seconds(3);
+	assert.deepEqual(team(), ["One running", "Two running", "Three running"]);
+	chat.o.jobs = ["Three"];
+	chat.o.recent = [{ id: "One", type: "task", status: "failed" }];
+	chat.seconds(3);
+	assert.deepEqual(team(), ["One failed", "Two done", "Three running"]);
+	chat.o.recent = [];
+	chat.seconds(3);
+	assert.deepEqual(team(), ["One failed", "Two done", "Three running"]);
+	await chat.emit("input", { source: "interactive", text: "next" });
+	chat.seconds(3);
+	assert.deepEqual(team(), ["Three running"]);
+});
+
+test("the pane follows the checkout a chat edits, not every note it writes elsewhere", async t => {
+	const chat = fakeOmp(t, "chat-work-01");
+	const two = join(root, "two");
+	mkdirSync(join(two, ".git"), { recursive: true });
+	await chat.emit("session_start");
+	const work = () => bus.loadAgent("chat-work-01")?.work;
+	const edit = (path: string, more: object = {}) => chat.emit("tool_result", { toolName: "write", input: { path }, isError: false, ...more });
+	await edit(join(root, "loose.txt"));
+	await edit("local://plan.md");
+	await edit(join(two, "x.ts"), { isError: true });
+	await edit(join(two, "x.ts"), { toolName: "read" });
+	assert.equal(work(), undefined);
+	await edit("src/a.ts");
+	assert.equal(work(), cwd);
+	await edit(join(two, "note.md"));
+	await edit(join(cwd, "b.ts"));
+	await edit(join(two, "note.md"));
+	await edit(join(two, "c.ts"));
+	assert.equal(work(), cwd);
+	assert.deepEqual(bus.loadAgent("chat-work-01")?.touched, [cwd, two]);
+	await chat.emit("tool_result", { toolName: "edit", input: { input: `@@:open ${join(two, "d.ts")}\n@@:find\nx` }, isError: false });
+	assert.equal(work(), two);
+	await chat.call("set_goal", { goal: "g", folder: cwd });
+	assert.equal(work(), cwd);
+	const three = join(root, "three");
+	mkdirSync(join(three, ".git"), { recursive: true });
+	assert.match(await chat.call("set_goal", { goal: "g", folder: three }), /Working in .*three/);
+	await chat.call("set_goal", { goal: "g", folder: cwd });
+	assert.deepEqual(bus.loadAgent("chat-work-01")?.touched, [two, three, cwd], "a folder it only named still counts as its own");
+	assert.match(await chat.call("set_goal", { goal: "g", folder: root }), /not in a git repository/);
+	assert.equal(work(), cwd);
+	assert.equal(bus.projectOf(bus.loadAgent("chat-work-01") as Agent).key, bus.findProject({ ...asker(), cwd }).key);
 });
 
 test("/new answers what the old conversation still owed and opens the new one", async t => {

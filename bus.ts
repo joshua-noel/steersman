@@ -38,6 +38,8 @@ export const LIMITS = {
 export type Step = { content: string; status: string };
 export type Phase = { name: string; tasks: Step[] };
 export type Job = { id: string; label: string; kind: string; percent: number | null };
+/** A subagent of a chat. */
+export type Helper = { id: string; what: string; state: "running" | "done" | "failed"; percent: number | null; at: number; endedAt?: number };
 export type Project = { key: string; name: string };
 export type Agent = {
 	sessionId: string;
@@ -49,6 +51,12 @@ export type Agent = {
 	cwd: string;
 	/** Folder the user named with /project, for a chat started outside its project. */
 	projectDir?: string;
+	/** The checkout this chat is changing, as its host sees it. Only for showing and for the user's own actions, never for permissions. */
+	work?: string;
+	/** Every checkout it changed files in. */
+	touched?: string[];
+	/** Its subagents since the user last wrote to it. */
+	team?: Helper[];
 	/** Decided by the host when the chat opens, so nothing the agent does to its files later can change it. */
 	project?: Project;
 	/** Set by the agent that started this one, until its own host takes over. */
@@ -161,6 +169,25 @@ function real(path: string): string {
 		return resolve(path);
 	}
 }
+
+/** The checkout holding a path: a repository's main folder, or one of its worktrees. */
+export function checkoutOf(path: string): string | undefined {
+	for (let d = resolve(path); ; d = dirname(d)) {
+		if (existsSync(join(d, ".git"))) return samePath(real(d), real(homedir())) ? undefined : d;
+		if (dirname(d) === d) return undefined;
+	}
+}
+/** Remembers that a chat works, or worked, in this checkout, the latest last. */
+export const touch = (a: Agent, root: string) => {
+	if (a.touched?.at(-1) !== root) a.touched = [...(a.touched ?? []).filter(f => f !== root), root].slice(-20);
+};
+/** Where a chat's work is: the folder the user named, else the checkout it is changing or changed last, else where it was started. */
+export const folderOf = (a: Agent): string => [a.projectDir, a.work, ...(a.touched ?? []).toReversed()].find(f => f && existsSync(f)) ?? a.cwd;
+/** Whether one of these folders is in the checkout `root`. */
+export const isIn = (root: string, ...folders: (string | undefined)[]) => folders.some(f => {
+	const top = f && checkoutOf(f);
+	return !!top && samePath(real(top), real(root));
+});
 
 /** The main folder of the git repository holding `dir`; a worktree counts as its main repository. */
 export function repoRoot(dir: string): string | undefined {

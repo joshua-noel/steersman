@@ -15,25 +15,26 @@ test("every view fits its pane at any size, and always shows the way to all keys
 				const at = `${w}x${h} ${JSON.stringify(Object.keys(o))}`;
 				assert.ok(d.lines.length <= h, `${at}: ${d.lines.length} lines`);
 				for (const l of d.lines) assert.ok(width(l) <= w, `${at}: ${width(l)} cells: ${text([l])}`);
-				if (o.confirm) assert.match(text(d.lines), d.confirmScroll ? /↓ read on/ : /y yes +Esc no/, at);
-				else if (!o.note) assert.match(text(d.lines), o.view === "keys" ? /Esc back/ : /\? keys/, at);
+				if (o.confirm) assert.match(text(d.lines), d.confirmScroll ? /↓ +read on/ : /y +yes +Esc +no/, at);
+				else if (!o.note) assert.match(text(d.lines), o.view === "keys" ? /Esc +back/ : /\? +keys/, at);
 			}
 });
 
 test("the chosen chat stays on a short screen, with a count of the hidden ones", () => {
+	for (const r of inOrder(rows)) for (const w of [50, 120]) for (const h of [9, 10, 12, 17, 19, 24]) assert.ok(draw(screen({ w, h, selected: r.id })).hits.some(x => x.id === r.id), `${r.title} at ${w}x${h}`);
 	for (const r of inOrder(rows)) {
 		const d = draw(screen({ w: 50, h: 14, selected: r.id }));
 		assert.ok(d.hits.some(x => x.id === r.id), r.title);
-		assert.match(text(d.lines), /[↑↓] \d more/);
+		assert.match(text(d.lines), /[↑↓] (\d|a bit) more/);
 	}
 });
 
 test("clicking a key in the footer or the question presses that key", () => {
-	for (const [o, key, label] of [[{}, " ", "Space"], [{ confirm }, "y", "y yes"], [{ confirm }, "\x1b", "Esc"]] as const) {
+	for (const [o, key, label] of [[{}, " ", "Space"], [{ confirm }, "y", "y  yes"], [{ confirm }, "\x1b", "Esc"]] as const) {
 		const d = draw(screen(o));
 		const hit = d.hits.find(x => x.key === key);
 		assert.ok(hit, label);
-		assert.equal(text([d.lines[hit.y - 1]]).slice(hit.x1 - 1, hit.x2).startsWith(label), true, label);
+		assert.equal(text([d.lines[hit.y - 1]]).slice(hit.x1 - 1, hit.x2).trim().startsWith(label), true, label);
 	}
 });
 

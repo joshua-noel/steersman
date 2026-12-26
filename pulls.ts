@@ -2,10 +2,10 @@
 // Nothing here goes to GitHub, and nothing is deleted, before the user has said yes to a Plan.
 import { execFile } from "node:child_process";
 import { existsSync, readFileSync, rmSync } from "node:fs";
-import { readdir, rm, unlink } from "node:fs/promises";
+import { readdir, rename, rm, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { type Agent, alive, box, listAgents, loadAgent, nameOf, newMessageId, plain, repoRoot, writeJson } from "./bus.ts";
+import { type Agent, alive, box, checkoutOf, folderOf, isIn, listAgents, loadAgent, nameOf, newMessageId, plain, repoRoot, writeJson } from "./bus.ts";
 import { git, tryGit, withNewFiles } from "./changes.ts";
 import { rex } from "./rex.ts";
 import { findExe } from "./start.ts";
@@ -134,33 +134,27 @@ export type Plan = { title: string; lines: string[]; act: () => Promise<string> 
 
 const plural = (n: number, what: string) => `${n} ${what}${n === 1 ? "" : "s"}`;
 const slugOf = (s: string) => plain(s).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 40).replace(/-$/, "") || "work";
-const topOf = (dir: string) => tryGit(dir, ["rev-parse", "--show-toplevel"]);
 // Without a terminal git would wait for a password that nobody can type.
 const push = (root: string, args: string[]) => git(root, ["push", "--quiet", "--no-follow-tags", "--no-recurse-submodules", ...args], { GIT_TERMINAL_PROMPT: "0" }, 300_000);
 
 /** Works out the next step and what it takes. Throws, in plain words, when there is nothing to do or it is not safe. */
 export async function planNext(agent: Agent): Promise<Plan> {
-	const s = await pullState(agent.cwd);
-	if (!s) throw new Error("This chat is not on a branch of a GitHub repository.");
+	const s = await pullState(folderOf(agent));
+	if (!s) throw new Error(`${folderOf(agent)} is not on a branch of a GitHub repository. If this chat works somewhere else, tell it /project <folder>.`);
 	const step = nextStep(s);
 	if (step === "merge") return planMerge(s, s.pull as Pull);
 	if (agent.busy) throw new Error("The chat is still working. Wait until it is done.");
-	const others = await othersIn(s.root, agent);
+	// To commit, it matters who ever changed files here; to delete a clean folder, only who works here now.
+	const othersHere = () => listAgents().filter(a => a.sessionId !== agent.sessionId && isIn(s.root, folderOf(a), a.work, a.cwd, ...(step === "clean up" ? [] : (a.touched ?? [])))).map(nameOf);
+	const others = othersHere();
 	const shown = await contents(s.root);
 	/** The user said yes to what was on the screen, so nothing may have changed since. */
 	const unchanged = async (closed = false) => {
 		const now = loadAgent(agent.sessionId);
-		const moved = !closed && (!now?.pid || now.pid !== agent.pid || now.busy || listAgents().some(a => a.sessionId !== agent.sessionId && a.rexBlock && a.rexBlock === agent.rexBlock));
-		if (moved || (await othersIn(s.root, agent)).join() !== others.join() || (await contents(s.root)) !== shown) throw new Error("The chat or its folder changed in the meantime, so nothing was done. Look again.");
+		const moved = !closed && (!now?.pid || now.pid !== agent.pid || now.busy || !isIn(s.root, folderOf(now)) || listAgents().some(a => a.sessionId !== agent.sessionId && a.rexBlock && a.rexBlock === agent.rexBlock));
+		if (moved || othersHere().join() !== others.join() || (await contents(s.root)) !== shown) throw new Error("The chat or its folder changed in the meantime, so nothing was done. Look again.");
 	};
 	return step === "clean up" ? planCleanUp(agent, s, s.pull as Pull, others, unchanged) : planSend(agent, s, others, unchanged);
-}
-
-/** Names of the other open chats working in this checkout. */
-async function othersIn(root: string, me: Agent): Promise<string[]> {
-	const names: string[] = [];
-	for (const a of listAgents()) if (a.sessionId !== me.sessionId && (await topOf(a.cwd)) === root) names.push(nameOf(a));
-	return names;
 }
 
 /** One value for the branch, the commit and the content of every file git would commit. */
@@ -191,7 +185,9 @@ async function planSend(agent: Agent, s: PullState, others: string[], unchanged:
 		const files = s.dirty.filter(l => match(l.slice(0, 2))).map(l => l.slice(3));
 		if (files.length) lines.push(`  ${what}: ${files.join(", ")}`);
 	};
-	const lines: string[] = [];
+	const lines = [`In ${s.root}`];
+	const unknown = s.dirty.length ? listAgents().filter(a => a.sessionId !== agent.sessionId && !checkoutOf(folderOf(a)) && !a.touched?.length).map(nameOf) : [];
+	if (unknown.length) lines.push(`These chats have not shown where they work, so check that no file below is theirs: ${unknown.join(", ")}`);
 	if (onMain) lines.push(`Make the branch ${branch}`);
 	if (s.dirty.length) lines.push(`Commit ${plural(s.dirty.length, "file")} as "${title}"`);
 	named("New", c => c === "??");
@@ -214,7 +210,7 @@ async function planSend(agent: Agent, s: PullState, others: string[], unchanged:
 			if (s.pull) return `Pushed to pull request #${s.pull.number}.`;
 			const body = commits.length === 1 && !s.dirty.length ? await tryGit(s.root, ["log", "-1", "--format=%b"]) : subjects.map(c => `- ${c}`).join("\n");
 			const url = (await outside.gh(["pr", "create", "--repo", s.slug, "--head", branch, "--base", s.main, "--title", title, "--body", body])).trim().split("\n").at(-1) ?? "";
-			watch(agent.sessionId, url);
+			watch(agent.sessionId, url, s.root);
 			return `Opened ${url}`;
 		},
 	};
@@ -252,11 +248,26 @@ async function scan(root: string): Promise<{ links: string[]; nested: string[] }
 }
 /** On Windows, deleting a folder can follow a link and empty the folder it points to. So all links go first, and one that will not go stops it. */
 async function removeFolder(root: string) {
-	const { links, nested } = await scan(root);
+	const { nested } = await scan(root);
 	if (nested.length) throw new Error(`Another repository appeared in ${nested[0]}, so the folder was not deleted.`);
-	for (const link of links) await unlink(link);
-	if ((await scan(root)).links.length) throw new Error("New links appeared in the folder, so it was not deleted.");
-	await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 });
+	// Windows refuses to rename a folder that a program is using, so it is either all deleted or left whole.
+	const doomed = `${root}.deleting-${newMessageId()}`;
+	for (const end = Date.now() + 10_000; ; await sleep(300)) {
+		try {
+			await rename(root, doomed);
+			break;
+		} catch {
+			// What a chat that just closed had started may need a moment to end.
+			if (Date.now() > end) throw new Error(`Something is still using ${root}, so nothing was deleted. Stop what runs there and try again.`);
+		}
+	}
+	try {
+		for (const { links: now } = await scan(doomed); now.length; ) await unlink(now.pop() as string);
+		if ((await scan(doomed)).links.length) throw new Error("new links appeared in it");
+		await rm(doomed, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 });
+	} catch (e) {
+		throw new Error(`The folder could not be deleted completely; what is left is in ${doomed}: ${e instanceof Error ? e.message : e}`);
+	}
 }
 
 async function planCleanUp(agent: Agent, s: PullState, p: Pull, others: string[], unchanged: (closed?: boolean) => Promise<void>): Promise<Plan> {
@@ -274,7 +285,9 @@ async function planCleanUp(agent: Agent, s: PullState, p: Pull, others: string[]
 	// Files git was told not to look at: a lower case letter or an S in front.
 	const unseen = isWorktree ? (await git(s.root, ["ls-files", "-v"])).split("\n").filter(l => /^[a-zS] /.test(l) && existsSync(join(s.root, l.slice(2)))).map(l => l.slice(2)) : [];
 	const remote = (await tryGit(s.root, ["ls-remote", "origin", `refs/heads/${s.branch}`])).split("\t")[0];
-	const lines = isWorktree ? ["Close this chat and its tab", `Delete the folder ${s.root}`] : [`Switch this folder to ${s.main} and bring it up to date`];
+	// A chat that was started somewhere else can go on without this folder.
+	const closes = isWorktree && isIn(s.root, agent.cwd);
+	const lines = isWorktree ? [...(closes ? ["Close this chat and its tab"] : []), `Delete the folder ${s.root}`] : [`Switch ${s.root} to ${s.main} and bring it up to date`];
 	if (ignored.length) lines.push(`  With files git ignores: ${ignored.join(", ")}`);
 	if (unseen.length) lines.push(`  With files whose changes git was told to skip: ${unseen.join(", ")}`);
 	lines.push(`Delete the branch ${s.branch}${remote === p.head ? ", here and on GitHub" : ""}`);
@@ -285,11 +298,13 @@ async function planCleanUp(agent: Agent, s: PullState, p: Pull, others: string[]
 			await unchanged();
 			const home = isWorktree ? (repo as string) : s.root;
 			if (isWorktree) {
-				if (agent.rexBlock) await outside.closePane(agent.rexBlock);
-				// Windows cannot delete a folder that a program is still running in.
-				for (const end = Date.now() + 15_000; alive(agent.pid) && Date.now() < end; ) await sleep(200);
-				if (alive(agent.pid)) throw new Error("The chat did not close, so nothing was deleted.");
-				await unchanged(true);
+				if (closes) {
+					if (agent.rexBlock) await outside.closePane(agent.rexBlock);
+					// Windows cannot delete a folder that a program is still running in.
+					for (const end = Date.now() + 15_000; alive(agent.pid) && Date.now() < end; ) await sleep(200);
+					if (alive(agent.pid)) throw new Error("The chat did not close, so nothing was deleted.");
+					await unchanged(true);
+				}
 				await removeFolder(s.root);
 				// Forgets this one only; `prune` would also forget worktrees on a drive that is not connected now.
 				await git(home, ["worktree", "remove", "--force", s.root]);
@@ -310,7 +325,7 @@ async function planCleanUp(agent: Agent, s: PullState, p: Pull, others: string[]
 
 // ───────────────────────── watching ─────────────────────────
 /** Lives in the chat's mailbox, so the chat's own program watches whether or not the pane is open. */
-type Watch = { url: string; since: string; /** Addresses of remarks that were passed on. */ seen: string[]; failedHead?: string; conflictHead?: string; /** Failures in a row. */ fails: number; conflicts: number };
+type Watch = { url: string; folder: string; since: string; /** Addresses of remarks that were passed on. */ seen: string[]; failedHead?: string; conflictHead?: string; /** Failures in a row. */ fails: number; conflicts: number };
 const watchFile = (id: string) => join(box(id, "in"), "..", "watch.json");
 /** After this many failed attempts in a row the user has to look. */
 const MAX_FAILS = 3;
@@ -322,9 +337,9 @@ export const isWatching = (id: string): string | undefined => {
 		return undefined;
 	}
 };
-export function watch(id: string, url: string) {
+export function watch(id: string, url: string, folder: string) {
 	if (!/^https:\/\/github\.com\/[^/\s]+\/[^/\s]+\/pull\/\d+$/.test(url)) throw new Error("Not a pull request.");
-	writeJson(watchFile(id), { url, since: new Date().toISOString(), seen: [], fails: 0, conflicts: 0 } satisfies Watch);
+	writeJson(watchFile(id), { url, folder, since: new Date().toISOString(), seen: [], fails: 0, conflicts: 0 } satisfies Watch);
 }
 export const unwatch = (id: string) => rmSync(watchFile(id), { force: true });
 
@@ -355,7 +370,9 @@ export async function checkWatch(agent: Agent): Promise<void> {
 	const file = watchFile(agent.sessionId);
 	if (!existsSync(file)) return;
 	const w = JSON.parse(readFileSync(file, "utf8")) as Watch;
-	const s = await pullState(agent.cwd);
+	w.folder ??= folderOf(agent);
+	if (!existsSync(w.folder)) return unwatch(agent.sessionId);
+	const s = await pullState(w.folder);
 	// The folder may be on another branch for a while.
 	const p = s?.own.find(x => x.url === w.url);
 	if (!s || !p) return;
@@ -369,7 +386,7 @@ export async function checkWatch(agent: Agent): Promise<void> {
 
 ${found.join("\n\n")}
 
-[Check each point yourself and fix what is right. ${agent.kind === "codex" ? "You cannot commit or push: change the files, and tell the user to press p in the Steersman pane to push them." : `Commit and push the fix to ${s.branch}.`} Do not merge and do not write on GitHub. If nothing needs to change, say why.]`,
+[Check each point yourself and fix what is right. ${agent.kind === "codex" ? "You cannot commit or push: change the files, and tell the user to press p in the Steersman pane to push them." : `Work in ${s.root}; commit and push the fix to ${s.branch}.`} Do not merge and do not write on GitHub. If nothing needs to change, say why.]`,
 		});
 	writeJson(file, w);
 }

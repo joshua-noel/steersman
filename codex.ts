@@ -44,7 +44,7 @@ if (inside(DIR, me.cwd) || inside(me.cwd, DIR)) {
 	console.error(`Open Codex in a project folder: ${me.cwd} holds steersman's own data.`);
 	process.exit(1);
 }
-me.project = findProject(me);
+me.project = (READ_ONLY && old?.project) || findProject(me);
 saveAgent(me);
 refuseStarted(id, `${me.title} was closed before finishing.`);
 const OUT = box(id, "out");
@@ -144,7 +144,7 @@ const shown = (command: string) =>
 		.replace(/\s+/g, " ")
 		.slice(0, 160);
 
-type CodexEvent = { type: string; thread_id?: string; message?: string; error?: { message?: string }; item?: { type: string; text?: string; command?: string; exit_code?: number; changes?: { path: string }[] } };
+type CodexEvent = { type: string; thread_id?: string; message?: string; error?: { message?: string }; item?: { type: string; text?: string; command?: string; exit_code?: number; changes?: { path: string }[]; items?: { text?: string; completed?: boolean }[] } };
 
 async function turn(prompt: string, limitMs?: number): Promise<Reply> {
 	stopped = undefined;
@@ -195,7 +195,12 @@ async function turn(prompt: string, limitMs?: number): Promise<Reply> {
 		}
 		if (e.type === "thread.started" && e.thread_id) thread = e.thread_id;
 		else if (e.type === "turn.failed" || e.type === "error") failure = e.error?.message ?? e.message ?? "Codex failed";
-		else if (e.type === "item.started" && e.item?.type === "command_execution" && !e.item.command?.includes("steersman.ts")) print(dim(`$ ${shown(e.item.command ?? "")}`));
+		else if (e.item?.type === "todo_list") {
+			const items = e.item.items ?? [];
+			const next = items.findIndex(i => !i.completed);
+			me.plan = items.length ? [{ name: "", tasks: items.map((i, k) => ({ content: String(i.text ?? ""), status: i.completed ? "completed" : k === next ? "in_progress" : "pending" })) }] : [];
+			saveAgent(me);
+		} else if (e.type === "item.started" && e.item?.type === "command_execution" && !e.item.command?.includes("steersman.ts")) print(dim(`$ ${shown(e.item.command ?? "")}`));
 		else if (e.type === "item.completed" && e.item?.type === "agent_message") {
 			last = e.item.text ?? "";
 			print(plain(last));

@@ -3,16 +3,17 @@
 // Drawing is in view.ts; press ? in the pane for the keys.
 import { execFile } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-import { type Agent as Chat, DIR, isPaused, type LogEntry, listAgents, loadAgent, plain, projectOf, readLog, setPaused } from "./bus.ts";
+import { basename, join } from "node:path";
+import { type Agent as Chat, checkoutOf, DIR, folderOf, isPaused, type LogEntry, listAgents, loadAgent, plain, projectOf, readLog, repoRoot, setPaused } from "./bus.ts";
 import { type Changes, changesIn } from "./changes.ts";
 import { isWatching, type Plan, type PullState, planNext, pullState, unwatch, watch } from "./pulls.ts";
 import { goToBlock, needsYou, programStatus, type RexStatus, rex } from "./rex.ts";
 import { OMP as findOmp, openReview, reviewByOther } from "./start.ts";
-import { type Drawn, draw as drawScreen, inOrder, type Limit, type Row, SPLIT, type Screen, type State } from "./view.ts";
+import { type Drawn, draw as drawScreen, columns, inOrder, type Limit, type Row, type Screen, type State } from "./view.ts";
 
 mkdirSync(DIR, { recursive: true });
 const PREFS = join(DIR, "pane-prefs.json");
+const HISTORY = join(DIR, "usage-history.json");
 const anchorArg = process.argv.indexOf("--anchor");
 const ANCHOR = anchorArg > 0 ? process.argv[anchorArg + 1] : (process.env.REX_OVERVIEW_ANCHOR ?? "");
 const OMP = findOmp();
@@ -26,9 +27,11 @@ const status = new Map<string, RexStatus>();
 const misses = new Map<string, number>();
 const changes = new Map<string, Changes | undefined>();
 const pulls = new Map<string, PullState | undefined>();
+const projects = new Map<string, string>();
 let messages: LogEntry[] = [];
 let limits: Limit[] = [];
 let usageAt = 0;
+let history: { at: number; used: number }[] = [];
 let paused = isPaused();
 
 let view: Screen["view"] = "list";
@@ -46,11 +49,20 @@ let drawn: Drawn = { lines: [], hits: [], maxScroll: 0, confirmScroll: 0, confir
 try {
 	only = JSON.parse(readFileSync(PREFS, "utf8")).mode === "chat";
 } catch {}
+try {
+	const saved: unknown = JSON.parse(readFileSync(HISTORY, "utf8"));
+	if (Array.isArray(saved)) history = saved.filter(h => typeof h?.at === "number" && typeof h.used === "number");
+} catch {}
 
 function loadChats() {
 	chats = listAgents()
 		.filter(c => (misses.get(c.rexBlock ?? "") ?? 0) < 3)
 		.map(c => JSON.parse(JSON.stringify(c), (_key, v) => (typeof v === "string" ? oneLine(v) : v)) as Chat);
+	for (const c of chats) {
+		// Started outside any project, a chat is named after the one it works in.
+		const top = projectOf(c).key.startsWith("chat:") ? checkoutOf(folderOf(c)) : undefined;
+		projects.set(c.sessionId, top ? basename(repoRoot(top) ?? top) : projectOf(c).name);
+	}
 	messages = readLog().slice(-200).map(m => ({ ...m, text: oneLine(m.text), fromName: oneLine(m.fromName), toName: oneLine(m.toName) }));
 	paused = isPaused();
 }
@@ -72,27 +84,30 @@ async function loadStatus() {
 	);
 }
 
-const wide = () => (process.stdout.columns ?? 80) - 1 >= SPLIT;
 /** The chat whose details are on the screen. */
-const inView = (): Chat | undefined => (only ? chats.find(c => c.rexBlock && c.rexBlock === ANCHOR) : view === "details" || (view === "list" && wide()) ? chats.find(c => c.sessionId === selected) : undefined);
+const inView = (): Chat | undefined => (only ? chats.find(c => c.rexBlock && c.rexBlock === ANCHOR) : view === "details" ? chats.find(c => c.sessionId === selected) : undefined);
 
+const pullAt = new Map<string, number>();
 const lastState = new Map<string, string>();
+const lastFolder = new Map<string, string>();
 const askAgain = new Map<string, number>();
 /** Asking git is slow, so only when a chat stops working, when it is first seen, or while it is looked at. */
 async function loadChanges() {
 	for (const c of chats) {
 		const state = status.get(c.sessionId)?.state ?? "";
-		const ended = lastState.get(c.sessionId) !== state && state !== "working";
+		const folder = folderOf(c);
+		const ended = (lastState.get(c.sessionId) !== state && state !== "working") || lastFolder.get(c.sessionId) !== folder;
+		if (lastFolder.get(c.sessionId) !== folder) pullAt.delete(c.sessionId);
+		lastFolder.set(c.sessionId, folder);
 		lastState.set(c.sessionId, state);
 		if (!ended && !(inView()?.sessionId === c.sessionId && Date.now() > (askAgain.get(c.sessionId) ?? 0))) continue;
 		const began = Date.now();
-		changes.set(c.sessionId, await changesIn(c.cwd).catch(() => undefined));
+		changes.set(c.sessionId, await changesIn(folderOf(c)).catch(() => undefined));
 		// A huge folder takes seconds; spend at most a twentieth of the time on it.
 		askAgain.set(c.sessionId, Date.now() + 20 * (Date.now() - began));
 	}
 }
 
-const pullAt = new Map<string, number>();
 /** GitHub allows 5,000 requests an hour: every half minute for the chat in view, every three minutes for the others. */
 async function loadPulls() {
 	for (const c of chats) {
@@ -108,7 +123,7 @@ async function loadPulls() {
 async function loadPull(c: Chat) {
 	pullAt.set(c.sessionId, Date.now());
 	try {
-		pulls.set(c.sessionId, await pullState(c.cwd));
+		pulls.set(c.sessionId, await pullState(folderOf(c)));
 	} catch {
 		// GitHub is out of reach: keep showing what was known. An action on it says why.
 	}
@@ -123,6 +138,10 @@ async function loadUsage() {
 		if (!next.length) return;
 		limits = next;
 		usageAt = Date.now();
+		const five = next.find(l => l.id.endsWith(":5h"));
+		if (!five) return;
+		history = [...history, { at: usageAt, used: five.used }].filter(h => usageAt - h.at < 5 * 3600_000).slice(-300);
+		writeFileSync(HISTORY, JSON.stringify(history));
 	} catch {}
 }
 
@@ -136,7 +155,7 @@ function toRow(c: Chat): Row {
 		id: c.sessionId,
 		title: title(c),
 		kind: c.kind ?? "omp",
-		project: projectOf(c).name,
+		project: projects.get(c.sessionId) ?? "",
 		goal: c.goal,
 		state: STATES[s?.state ?? ""] ?? "idle",
 		ask: s?.kind && oneLine(s.kind),
@@ -144,6 +163,7 @@ function toRow(c: Chat): Row {
 		since: Date.parse(s?.updated_at ?? "") || undefined,
 		plan: c.plan,
 		jobs: c.jobs,
+		team: c.team ?? [],
 		waitingFor: (c.waiting ?? []).map(id => chats.find(x => x.sessionId === id)).map(x => (x ? title(x) : "a closed chat")),
 		changes: changes.get(c.sessionId),
 		pull: pull && { ...pull, title: oneLine(pull.title), failed: pull.failed.map(f => ({ ...f, name: oneLine(f.name) })) },
@@ -169,6 +189,7 @@ function draw() {
 		scroll,
 		limits,
 		usageAt,
+		history: history.map(h => h.used),
 		paused,
 		messages,
 		note,
@@ -225,7 +246,7 @@ function pullRequest() {
 				try {
 					return await plan.act();
 				} finally {
-					changes.set(agent.sessionId, await changesIn(agent.cwd).catch(() => undefined));
+					changes.set(agent.sessionId, await changesIn(folderOf(agent)).catch(() => undefined));
 					await loadPull(agent);
 				}
 			},
@@ -238,12 +259,13 @@ function toggleWatch() {
 			unwatch(agent.sessionId);
 			return "No longer watching.";
 		}
-		const p = (await pullState(agent.cwd))?.pull;
-		if (p?.state !== "OPEN") return "This chat's branch has no open pull request.";
+		const s = await pullState(folderOf(agent));
+		const p = s?.pull;
+		if (!s || p?.state !== "OPEN") return "This chat's branch has no open pull request.";
 		return ask({
 			title: `Watch pull request #${p.number}?`,
 			lines: ["Wake this chat when a check fails, someone comments, or it conflicts", agent.kind === "codex" ? "It then changes the files here; you push them with p" : "It then fixes the problem and pushes to the pull request by itself"],
-			act: async () => (watch(agent.sessionId, p.url), `Watching #${p.number}.`),
+			act: async () => (watch(agent.sessionId, p.url, s.root), `Watching #${p.number}.`),
 		});
 	});
 }
@@ -291,14 +313,17 @@ function show(next: Screen["view"]) {
 	view = next;
 	scroll = 0;
 }
-function move(by: number) {
+function move(by: number, side = false) {
 	if (only || view !== "list") {
 		scroll = Math.max(0, Math.min(drawn.maxScroll, scroll + by));
 		return;
 	}
+	const cols = side ? 1 : columns((process.stdout.columns ?? 80) - 1);
 	const rows = inOrder(chats.map(toRow));
 	const at = rows.findIndex(r => r.id === selected);
-	selected = rows[Math.max(0, Math.min(rows.length - 1, at + by))]?.id ?? "";
+	const last = Math.ceil(rows.length / cols) - 1;
+	const row = Math.max(0, Math.min(last, Math.floor(at / cols) + by));
+	selected = rows[Math.min(rows.length - 1, row * cols + (Math.max(0, at) % cols))]?.id ?? "";
 	scroll = 0;
 }
 
@@ -358,6 +383,15 @@ function onKey(k: string) {
 		case "j":
 			move(1);
 			break;
+		case "\x1b[D":
+		case "h":
+			if (view === "list" && !only) move(-1, true);
+			else show("list");
+			break;
+		case "\x1b[C":
+		case "l":
+			if (view === "list" && !only) move(1, true);
+			break;
 		case "\x1b[5~":
 			move(-10);
 			break;
@@ -386,9 +420,8 @@ function onMouse(b: number, x: number, y: number, press: boolean) {
 		const hit = drawn.hits.find(r => y === r.y && x >= r.x1 && x <= r.x2);
 		if (hit?.key) return onKey(hit.key);
 		if (hit?.id && !asked) {
-			// The first click chooses; in a pane without details beside the list, a click opens them.
 			selected = hit.id;
-			show(wide() ? "list" : "details");
+			show("details");
 		}
 	}
 	draw();
