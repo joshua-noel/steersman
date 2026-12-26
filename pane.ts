@@ -1,34 +1,24 @@
-// Rex overview pane. Run: node pane.ts [--anchor <rex block id>]   (Node 24+ runs .ts directly)
-// Reads ~/.omp/agent/overview/*.json (written by extension.ts), Rex program status and `omp usage`.
-// Keys: ↑↓/jk select · Enter open · Esc back · Tab overview ⇄ this chat · g go to chat · q quit.
+// The steersman pane. Run: node pane.ts [--anchor <rex block id>]   (Node 24+ runs .ts directly)
+// Reads ~/.omp/agent/overview/*.json (written by extension.ts and codex.ts), Rex program status,
+// messages between agents and `omp usage`. Keys are listed in README.md.
 // Mouse: click a card to open it, wheel to move.
 import { execFile } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { delimiter, join } from "node:path";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { type Agent as Chat, DIR, isPaused, type LogEntry, listAgents, plain, projectOf, readLog, setPaused } from "./bus.ts";
+import { goToBlock, needsYou, programStatus, type RexStatus } from "./rex.ts";
+import { OMP as findOmp } from "./start.ts";
 
-const DIR = join(homedir(), ".omp", "agent", "overview");
+mkdirSync(DIR, { recursive: true });
 const PREFS = join(DIR, "pane-prefs.json");
 const HISTORY = join(DIR, "usage-history.json");
 const anchorArg = process.argv.indexOf("--anchor");
 const ANCHOR = anchorArg > 0 ? process.argv[anchorArg + 1] : (process.env.REX_OVERVIEW_ANCHOR ?? "");
 
-type Step = { content: string; status: string };
-type Phase = { name: string; tasks: Step[] };
-type Job = { id: string; label: string; kind: string; percent: number | null };
-type Chat = { sessionId: string; pid: number; rexBlock: string | null; title: string; goal: string; plan: Phase[]; jobs: Job[]; updatedAt: number };
-type RexStatus = { state: string; kind?: string; msg?: string };
 type Limit = { id: string; used: number; resetsAt: number | null };
 type Hit = { x1: number; x2: number; y1: number; y2: number; id: string };
 
-function findExe(name: string, fallbacks: string[]): string {
-	const exts = process.platform === "win32" ? [".exe", ".cmd", ""] : [""];
-	for (const dir of (process.env.PATH ?? "").split(delimiter))
-		for (const ext of exts) if (dir && existsSync(join(dir, name + ext))) return join(dir, name + ext);
-	return fallbacks.find(p => existsSync(p)) ?? name;
-}
-const REX = findExe("rex", [join(homedir(), "AppData/Local/Superlogical/Rex/bin/rex.exe"), "/Applications/Rex.app/Contents/MacOS/rex"]);
-const OMP = findExe("omp", [join(homedir(), "AppData/Local/omp/omp.exe")]);
+const OMP = findOmp();
 
 function run(cmd: string, args: string[], timeout = 20000): Promise<string> {
 	const { promise, resolve } = Promise.withResolvers<string>();
@@ -45,7 +35,10 @@ let limits: Limit[] = [];
 let usageAt = 0;
 let history: { at: number; used: number }[] = [];
 let mode: "overview" | "chat" = "overview";
-let view: "list" | "detail" = "list";
+let view: "list" | "detail" | "messages" = "list";
+let messages: LogEntry[] = [];
+let paused = isPaused();
+const projects = new Map<string, string>();
 let selected = 0;
 let detailId = "";
 let hits: Hit[] = [];
@@ -58,29 +51,13 @@ try {
 	history = JSON.parse(readFileSync(HISTORY, "utf8"));
 } catch {}
 
-function alive(pid: number): boolean {
-	if (!pid) return false;
-	try {
-		process.kill(pid, 0);
-		return true;
-	} catch (e) {
-		return (e as NodeJS.ErrnoException).code === "EPERM";
-	}
-}
-
 function loadChats() {
-	const out: Chat[] = [];
-	let names: string[] = [];
-	try {
-		names = readdirSync(DIR).filter(n => n.endsWith(".json") && !n.startsWith("pane-") && !n.startsWith("usage-"));
-	} catch {}
-	for (const n of names) {
-		try {
-			const c = JSON.parse(readFileSync(join(DIR, n), "utf8")) as Chat;
-			if (alive(c.pid) && (misses.get(c.rexBlock ?? "") ?? 0) < 3) out.push(c);
-		} catch {}
-	}
-	chats = out;
+	chats = listAgents()
+		.filter(c => (misses.get(c.rexBlock ?? "") ?? 0) < 3)
+		.map(c => JSON.parse(JSON.stringify(c), (_key, v) => (typeof v === "string" ? oneLine(v) : v)) as Chat);
+	for (const c of chats) projects.set(c.sessionId, projectOf(c).name);
+	messages = readLog().slice(-200);
+	paused = isPaused();
 }
 
 async function loadStatus() {
@@ -88,17 +65,12 @@ async function loadStatus() {
 		chats.map(async c => {
 			if (!c.rexBlock) return;
 			const block = c.rexBlock;
-			const raw = await run(REX, ["block", "call", "-b", block, "program_status"], 8000);
-			if (!raw.trim()) {
+			const s = await programStatus(block);
+			if (s) {
+				misses.delete(block);
+				status.set(c.sessionId, { ...s, msg: s.msg && oneLine(s.msg) });
+			} else {
 				misses.set(block, (misses.get(block) ?? 0) + 1);
-				status.delete(c.sessionId);
-				return;
-			}
-			misses.delete(block);
-			try {
-				const recs = (JSON.parse(raw).records ?? []) as RexStatus[];
-				status.set(c.sessionId, recs.find(r => r.state) ?? { state: "idle" });
-			} catch {
 				status.delete(c.sessionId);
 			}
 		}),
@@ -141,6 +113,8 @@ const INK: RGB = [20, 22, 30];
 const fg = ([r, g, b]: RGB, s: string) => `${E}38;2;${r};${g};${b}m${s}${E}39m`;
 const bg = ([r, g, b]: RGB, s: string) => `${E}48;2;${r};${g};${b}m${s}${E}49m`;
 const bold = (s: string) => `${E}1m${s}${E}22m`;
+// Names, goals and messages come from agents and must not carry terminal codes or line breaks.
+const oneLine = (s: string) => plain(s).replace(/\s+/g, " ").trim();
 const strip = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, "");
 
 function mix(a: RGB, b: RGB, t: number): RGB {
@@ -306,13 +280,20 @@ function progressLine(c: Chat, w: number): string {
 	return `${bar(done / all.length, barW, false)} ${fg(TEXT, count)}${cur && rest > 6 ? fg(GREY, ` · ${cut(cur.content, rest - 3)}`) : ""}`;
 }
 
+/** Which agent and project, and who it is waiting for. */
+function origin(c: Chat): string {
+	const names = (c.waiting ?? []).map(id => chats.find(x => x.sessionId === id)).map(x => (x ? titleOf(x) : "a closed chat"));
+	return [c.kind === "codex" ? "Codex" : "omp", projects.get(c.sessionId) ?? "", names.length ? `waiting for ${names.join(", ")}` : ""].filter(Boolean).join(" · ");
+}
+
 function card(c: Chat, w: number, isSel: boolean): string[] {
 	const l = look(c.sessionId);
 	const inner = w - 4;
 	const lines = [
-		c.goal ? fg(TEXT, cut(c.goal, inner)) : fg(GREY, "no goal set yet"),
-		progressLine(c, inner),
+		fg(GREY, cut(origin(c), inner)),
 	];
+	if (c.goal) lines.push(fg(TEXT, cut(c.goal, inner)));
+	if (steps(c).length) lines.push(progressLine(c, inner));
 	const msg = status.get(c.sessionId)?.msg;
 	if (msg) lines.push(fg(GREY, cut(msg, inner)));
 	if (c.jobs.length) {
@@ -356,10 +337,14 @@ function detailView(c: Chat | undefined, w: number): string[] {
 	const inner = w - 4;
 	const out: string[] = [];
 	const msg = status.get(c.sessionId)?.msg;
-	const head = c.goal ? wrap(c.goal, inner).map(line => fg(TEXT, bold(line))) : [fg(GREY, "No goal yet: the chat sets one once it knows what it is for.")];
+	const head = [fg(GREY, cut(origin(c), inner))];
+	if (c.goal || c.kind !== "codex") head.push(...(c.goal ? wrap(c.goal, inner).map(line => fg(TEXT, bold(line))) : [fg(GREY, "No goal yet: the chat sets one once it knows what it is for.")]));
 	if (msg) head.push(fg(GREY, cut(msg, inner)));
-	head.push("", progressLine(c, inner));
+	if (c.kind !== "codex") head.push("", progressLine(c, inner));
 	out.push(...box(head, w, "brand", `${fg(l.color, l.icon)} ${bold(cut(titleOf(c), inner - width(l.label) - 8))}`, pill(l)), "");
+	const talk = messages.filter(m => m.from === c.sessionId || m.to === c.sessionId);
+	if (talk.length) out.push(fg(TEXT, bold("Messages")), ...messageLines(talk, w, 8), "");
+	if (c.kind === "codex") return out;
 
 	const plan: string[] = [];
 	if (!c.plan.length) plan.push(fg(GREY, "No plan yet. It appears the next time the chat updates its todo list."));
@@ -383,6 +368,20 @@ function detailView(c: Chat | undefined, w: number): string[] {
 		for (const j of c.jobs) plan.push(`${fg(CYAN, SPIN[frame % SPIN.length])} ${fg(CYAN, cut(`${j.label}${j.percent != null ? ` · ${j.percent}%` : ""}`, inner - 4))}`);
 	}
 	out.push(...box(plan, w, FAINT, bold(gradient("Plan"))));
+	return out;
+}
+
+/** Newest last. */
+function messageLines(entries: LogEntry[], w: number, room: number): string[] {
+	const out: string[] = [];
+	// A chat may have been named after it sent the message.
+	const name = (id: string, then: string) => oneLine(chats.find(c => c.sessionId === id)?.title || then);
+	for (const m of entries.slice(-room)) {
+		const time = new Date(m.at).toTimeString().slice(0, 5);
+		const who = Math.max(8, Math.min(18, Math.floor((w - 12) / 4)));
+		const pair = `${pad(cut(name(m.from, m.fromName), who), who)} → ${pad(cut(name(m.to, m.toName), who), who)}`;
+		out.push(cut(`${fg(GREY, time)} ${fg(TEXT, pair)}  ${fg(m.type === "refused" ? AMBER : GREY, oneLine(m.text))}`, w));
+	}
 	return out;
 }
 
@@ -414,13 +413,18 @@ function draw() {
 	const w = Math.max(24, (process.stdout.columns ?? 80) - 1);
 	const h = process.stdout.rows ?? 30;
 	hits = [];
-	const top = [...header(w), ...usagePanel(w), ""];
+	const top = [...header(w), ...usagePanel(w), ...(paused ? [fg(AMBER, cut("Messages between agents are stopped. Press s to allow them.", w))] : []), ""];
 	let body: string[];
 	let keys: [string, string][];
 	const anchorChat = chats.find(c => c.rexBlock && ANCHOR && c.rexBlock === ANCHOR);
 	if (mode === "chat") {
 		body = detailView(anchorChat, w);
 		keys = [["⇥", "all chats"], ["q", "close"]];
+	} else if (view === "messages") {
+		body = [fg(TEXT, bold("Messages between agents")), ""];
+		if (messages.length) body.push(...messageLines(messages, w, Math.max(1, h - top.length - 5)));
+		else body.push(...wrap("None yet. Ask any chat to work with another one, or to start a Codex or omp agent on a task.", w).map(l => fg(GREY, l)));
+		keys = [["esc", "back"], ["n", "next needing you"], ["s", paused ? "allow" : "stop"], ["q", "close"]];
 	} else if (view === "detail") {
 		body = detailView(
 			chats.find(c => c.sessionId === detailId),
@@ -429,7 +433,7 @@ function draw() {
 		keys = [["esc", "back"], ["g", "go to chat"], ["⇥", "this chat"], ["q", "close"]];
 	} else {
 		body = listView(w, top.length, h - top.length - 2);
-		keys = [["↑↓", "select"], ["⏎", "open"], ["g", "go"], ["⇥", "this chat"], ["q", "close"]];
+		keys = [["n", "next needing you"], ["⏎", "open"], ["g", "go"], ["m", "messages"], ["s", paused ? "allow" : "stop"], ["⇥", "this chat"], ["q", "close"]];
 	}
 	const lines = [...top, ...body].slice(0, h - 2);
 	while (lines.length < h - 2) lines.push("");
@@ -454,13 +458,33 @@ function openSelected() {
 
 async function goTo() {
 	const id = mode === "chat" ? undefined : view === "detail" ? detailId : sorted()[selected]?.sessionId;
-	const c = chats.find(x => x.sessionId === id);
+	await open(chats.find(x => x.sessionId === id));
+}
+
+async function open(c: Chat | undefined) {
 	if (!c?.rexBlock) return;
 	note = `Opening ${titleOf(c)}…`;
 	draw();
-	await run(REX, ["block", "focus", c.rexBlock]);
-	note = "";
+	tell(await goToBlock(c.rexBlock));
+}
+
+let noteTimer: NodeJS.Timeout | undefined;
+function tell(s: string) {
+	clearTimeout(noteTimer);
+	note = s;
+	if (s) noteTimer = setTimeout(() => ((note = ""), draw()), 4000);
 	draw();
+}
+
+let lastNext = "";
+/** Longest-waiting chat first; pressing again moves on to the one after it. */
+async function goNext() {
+	await loadStatus();
+	const all = needsYou(chats, c => status.get(c.sessionId));
+	if (!all.length) return tell("Nothing needs you.");
+	const next = all[(all.findIndex(c => c.sessionId === lastNext) + 1) % all.length];
+	lastNext = next.sessionId;
+	await open(next);
 }
 
 function quit() {
@@ -475,6 +499,13 @@ function onKey(k: string) {
 	if (k === "\t") {
 		mode = mode === "chat" ? "overview" : "chat";
 		savePrefs();
+	} else if (k === "n") void goNext();
+	else if (k === "s") {
+		setPaused(!paused);
+		paused = !paused;
+	} else if (k === "m" && mode === "overview") view = view === "messages" ? "list" : "messages";
+	else if (mode === "overview" && view === "messages") {
+		if (k === "\x1b" || k === "\x7f") view = "list";
 	} else if (mode === "overview" && view === "list") {
 		if (k === "\x1b[A" || k === "k") selected = Math.max(0, selected - cols);
 		else if (k === "\x1b[B" || k === "j") selected = Math.min(n - 1, selected + cols);
