@@ -3,7 +3,8 @@
 // ask, answer and start other agents (bus.ts holds the rules).
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { resolve } from "node:path";
-import { type Agent, answer, askText, box, checkoutOf, describeAgents, findAgent, findProject, folderOf, handle, type Helper, isPaused, lateReplyText, listAgents, LIMITS, loadAgent, type Message, nameOf, type Phase, projectOf, readLog, refuseAll, refuseStarted, saveAgent, send, settleLost, takeFromUser, takeNext, tellAsUser, takeReply, touch, waitingReplies, waitReply, withdraw } from "./bus.ts";
+import { BOARD, describeBoard, findGoal, moveGoal, readBoard } from "./board.ts";
+import { type Agent, answer, askText, box, checkoutOf, describeAgents, findAgent, findProject, folderOf, handle, type Helper, isPaused, lateReplyText, listAgents, LIMITS, loadAgent, type Message, nameOf, type Phase, projectOf, readLog, refuseAll, refuseStarted, repoRoot, saveAgent, send, settleLost, takeFromUser, takeNext, tellAsUser, takeReply, touch, waitingReplies, waitReply, withdraw } from "./bus.ts";
 import { changesIn, describeChanges, diffOf, splitDiff } from "./changes.ts";
 import { checkWatch, isWatching, pullState, unwatch, watch } from "./pulls.ts";
 import { reviewByOther, type StartOptions, startAgent } from "./start.ts";
@@ -127,6 +128,7 @@ export default function steersman(pi: ExtensionAPI) {
 			projectDir: old?.projectDir,
 			title: pi.getSessionName() ?? old?.title ?? "",
 			goal: old?.goal ?? "",
+			card: old?.card,
 			plan: old?.plan ?? [],
 			work: old?.work,
 			touched: old?.touched,
@@ -464,22 +466,47 @@ export default function steersman(pi: ExtensionAPI) {
 		name: "set_goal",
 		label: "Set goal",
 		description:
-			"Record this chat's end goal, and the folder it is changing, for the user's overview pane. Call once the goal is clear, and again when either changes, for example when you move to another worktree.",
+			`Record this chat's end goal, and the folder it is changing, for the user's overview pane. Call once the goal is clear, and again when either changes, for example when you move to another worktree. A project may keep its larger goals on a board, ${BOARD}: say which one this work serves with board_goal, and move it with column when you start it or finish all of it. That changes the board in the project's main folder; never edit a worktree's copy of it.`,
 		parameters: z.object({
 			goal: z.string().describe("The end goal, one plain line, under 100 characters"),
 			folder: z.string().optional().describe("Full path of the repository or worktree whose files you change"),
+			board_goal: z.string().optional().describe("Title of the goal on the project's board that this chat works toward; empty for none"),
+			column: z.string().optional().describe("Move that goal to this column of the board, such as Doing. Done only when all of the goal is finished, not just this chat's part"),
 		}),
 		async execute(_id, params) {
 			if (!live) return say("Only the main chat sets a goal.");
-			const p = params as { goal: string; folder?: string };
+			const p = params as { goal: string; folder?: string; board_goal?: string; column?: string };
 			live.agent.goal = p.goal.replace(/\s+/g, " ").trim().slice(0, 160);
 			const root = p.folder && checkoutOf(resolve(live.agent.cwd, p.folder));
 			if (root) {
 				live.agent.work = root;
 				touch(live.agent, root);
 			}
+			// The board of the main checkout, also from a worktree, so the user sees a move at once.
+			const top = repoRoot(folderOf(live.agent));
+			const board = top ? readBoard(top) : undefined;
+			let onBoard = "";
+			if (p.board_goal === "") live.agent.card = undefined;
+			const wanted = p.board_goal || (p.column ? live.agent.card : undefined);
+			if (wanted || p.column) {
+				const found = board && wanted ? findGoal(board, wanted) : undefined;
+				if (!top || !board) onBoard = `. This project has no ${BOARD}, so there is no board to change`;
+				else if (!found) onBoard = `. ${wanted ? `No single goal on the board matches "${wanted}"` : "Say which goal to move with board_goal"}. The board: ${describeBoard(board)}`;
+				else {
+					live.agent.card = found.title;
+					onBoard = `. Working toward "${found.title}" on the board`;
+					try {
+						if (p.column) {
+							moveGoal(top, found.title, p.column);
+							onBoard += `, now in ${p.column}`;
+						}
+					} catch (e) {
+						onBoard += `, but it was not moved: ${e instanceof Error ? e.message : e}`;
+					}
+				}
+			} else if (board?.length && p.board_goal === undefined && !live.agent.card) onBoard = `. This project's board has these larger goals: ${describeBoard(board)}. If this work serves one, call set_goal again with board_goal`;
 			saveAgent(live.agent);
-			return say(`Goal set: ${live.agent.goal}${p.folder && !root ? `. ${p.folder} is not in a git repository, so the pane cannot show its changes` : root ? `. Working in ${root}` : ""}`);
+			return say(`Goal set: ${live.agent.goal}${p.folder && !root ? `. ${p.folder} is not in a git repository, so the pane cannot show its changes` : root ? `. Working in ${root}` : ""}${onBoard}`);
 		},
 	});
 

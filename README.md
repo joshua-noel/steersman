@@ -1,6 +1,6 @@
 # steersman
 
-A control room for coding agents inside Rex. A pane shows Claude usage and every open omp and Codex chat: who needs you, one-line goal, plan progress and running subagents. Chats can ask each other questions, and start new agents in their own git worktrees. **Ctrl+Shift+H** opens it to the right of the current pane, or closes it. Any key works; avoid ones other apps grab system-wide (AMD Radeon Software takes Ctrl+Shift+O, E, G, S and others by default).
+A control room for coding agents inside Rex. A pane shows Claude and Codex usage and every open omp and Codex chat: who needs you, one-line goal, plan progress and running subagents. A board shows each project's larger goals. Chats can ask each other questions, and start new agents in their own git worktrees. **Ctrl+Shift+H** opens it to the right of the current pane, or closes it. Any key works; avoid ones other apps grab system-wide (AMD Radeon Software takes Ctrl+Shift+O, E, G, S and others by default).
 
 | File | What it is |
 |---|---|
@@ -11,6 +11,7 @@ A control room for coding agents inside Rex. A pane shows Claude usage and every
 | `bus.ts` | Shared core: agent records, the rules, messages and their log. |
 | `start.ts`, `rex.ts` | Opening agents and reviews in new tabs; talking to Rex. |
 | `changes.ts` | What a chat has changed in its folder. |
+| `board.ts` | A project's larger goals in its `docs/board.md`: reading them and moving one. |
 | `pulls.ts` | Pull requests: their state, the next step, and watching. |
 | `view.ts` | Draws the pane; `pane.ts` feeds it and handles keys. |
 
@@ -74,6 +75,7 @@ Data is in `~/.omp/agent/overview/` (`STEERSMAN_DIR` moves it): one record per c
 | p | Pull request: open, push, merge or clean up, whichever comes next |
 | w | Watch the pull request, or stop watching |
 | o | Open the pull request in the browser |
+| b | Board of the project's larger goals, and back |
 | m | Messages between agents |
 | s | Stop messages between agents, or allow them again |
 | Tab | Only the chat beside the pane, or all chats; remembered |
@@ -82,9 +84,43 @@ Data is in `~/.omp/agent/overview/` (`STEERSMAN_DIR` moves it): one record per c
 
 The mouse works too: click a chat, a key at the bottom, or an answer. Cards sort needs-you first (longest waiting on top), then failed, working, done, idle. Two columns when the pane is 119 columns or wider. In the details, ← goes back too.
 
+**Usage.** Claude's and Codex's limits, as omp reads them. Codex shows once you have signed in to ChatGPT in omp (`/login`).
+
 **Steps and agents.** A working chat's card shows its todo list around the current step, and its subagents: running, finished or failed. Codex chats show the plan Codex makes. A chat that makes no list has none to show; omp chats are asked to keep one for work of three or more steps. The list of subagents starts afresh when you write to the chat.
 
 **Which folder.** Changes, reviews and pull requests are about the checkout a chat is working in, not where it was started. That is the folder you named with `/project`, else the one the chat named with `set_goal` or edits files in (it takes three edits in a row to move to another). Edits made through shell commands or scripts are not noticed; name the folder then. This is never used for permissions between projects.
+
+## The board
+
+**b** shows the larger goals of the chosen chat's project as columns of cards. They are in a plain file in the project, `docs/board.md`:
+
+```markdown
+## Later
+
+- Sellers manage their own stock
+
+## Doing
+
+- Checkout nobody abandons
+  - Done when 9 of 10 carts are paid for
+
+## Done
+```
+
+Each `##` heading is a column, each list item a goal, and the indented lines below it are its notes. Name the columns as you like. To start one, ask a chat in the project to draft it from your plans.
+
+| Key | What it does |
+|---|---|
+| ↑↓ ←→ / jk hl | Choose a goal; it opens to show all its notes |
+| Shift+arrows / JK HL | Move the goal to another column, or up and down |
+| Enter | Go to the chat that works on it |
+| Tab | The next project that has a board |
+| b, Esc | Back to the chats |
+
+- **Chats on a goal.** An omp chat says which goal it works toward, and moves it, with `set_goal`. The card then shows the chat with its state and steps. Agents it starts, Codex too, count for the same goal. A Codex agent moves a goal by editing the file, but only when it works in the project's main folder; in a worktree it reports a finished goal in its answer instead.
+- **Moving changes the file** in the project's main folder and nothing else; it is committed when you or a chat next commits there. Do not edit a worktree's copy: once that is merged, git refuses to pull it over a move you made in the main folder.
+- A project appears here once a chat has worked in it, also after that chat has closed.
+- If two goals have the same title, only the first can be moved. If you rename a goal, a chat that works on it no longer shows on its card until it names the goal again.
 
 ## Agents working together
 

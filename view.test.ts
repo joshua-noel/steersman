@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { detailLines, draw, inOrder, width } from "./view.ts";
 import type { Screen } from "./view.ts";
-import { rows, screen } from "./view.fixture.ts";
+import { board, rows, screen } from "./view.fixture.ts";
 
 const text = (lines: string[]) => lines.map(l => l.replace(/\x1b\[[0-9;]*m/g, "")).join("\n");
 const confirm = { title: "Merge pull request #139 of a repository with quite a long name?", lines: ["one", "  two"], scroll: 0, read: false };
@@ -10,7 +10,7 @@ const confirm = { title: "Merge pull request #139 of a repository with quite a l
 test("every view fits its pane at any size, and always shows the way to all keys or an answer", () => {
 	for (const w of [24, 50, 80, 120, 200])
 		for (const h of [8, 14, 40])
-			for (const o of [{}, { view: "details" }, { view: "messages" }, { view: "keys" }, { confirm }, { note: "x ".repeat(300) }, { rows: [], limits: [] }, { paused: true, scroll: 99 }, { only: true }] as Partial<Screen>[]) {
+			for (const o of [{}, { view: "details" }, { view: "messages" }, { view: "keys" }, { view: "board", board: board() }, { view: "board", board: board({ columns: undefined }) }, { view: "board", board: board({ columns: [] }) }, { confirm }, { note: "x ".repeat(300) }, { rows: [], limits: [] }, { paused: true, scroll: 99 }, { only: true }] as Partial<Screen>[]) {
 				const d = draw(screen({ w, h, ...o }));
 				const at = `${w}x${h} ${JSON.stringify(Object.keys(o))}`;
 				assert.ok(d.lines.length <= h, `${at}: ${d.lines.length} lines`);
@@ -27,6 +27,19 @@ test("the chosen chat stays on a short screen, with a count of the hidden ones",
 		assert.ok(d.hits.some(x => x.id === r.id), r.title);
 		assert.match(text(d.lines), /[↑↓] (\d|a bit) more/);
 	}
+});
+
+test("the chosen goal stays on the board at any size, with the chats that work on it", () => {
+	for (const w of [24, 50, 80, 200])
+		for (const h of [12, 20, 40])
+			for (const [col, row] of [[0, 0], [0, 8], [1, 1], [2, 0]]) {
+				const d = draw(screen({ w, h, view: "board", board: board({ col, row }) }));
+				assert.ok(d.hits.some(x => x.goal?.col === col && x.goal.row === row), `${col}/${row} at ${w}x${h}`);
+			}
+	const all = text(draw(screen({ w: 120, h: 40, view: "board", board: board() })).lines);
+	assert.match(all, /Later 9 .*Next 2 .*Doing 2 .*Done 0/);
+	assert.match(all, /Fix login retry/);
+	assert.match(all, /2\/4 steps/);
 });
 
 test("clicking a key in the footer or the question presses that key", () => {

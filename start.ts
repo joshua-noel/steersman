@@ -51,7 +51,7 @@ export async function startAgent(me: Agent, o: StartOptions, askUser: (question:
 	const folder = resolve(o.folder ?? me.projectDir ?? me.cwd);
 	if (!existsSync(folder)) throw new Error(`No such folder: ${folder}`);
 
-	const agent: Agent = { sessionId: randomUUID(), kind: o.kind, pid: process.pid, rexBlock: null, cwd: folder, title: o.name, goal: o.task.replace(/\s+/g, " ").trim().slice(0, 100), plan: [], jobs: [], parent: me.sessionId, starting: true, updatedAt: 0 };
+	const agent: Agent = { sessionId: randomUUID(), kind: o.kind, pid: process.pid, rexBlock: null, cwd: folder, title: o.name, goal: o.task.replace(/\s+/g, " ").trim().slice(0, 100), card: me.card, plan: [], jobs: [], parent: me.sessionId, starting: true, updatedAt: 0 };
 	// A reviewer works for the chat it reviews, wherever that chat was started.
 	agent.project = o.readOnly ? projectOf(me) : findProject(agent);
 	const no = await allowed(me, agent.project, askUser);

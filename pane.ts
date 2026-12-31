@@ -1,10 +1,12 @@
 // The steersman pane. Run: node pane.ts [--anchor <rex block id>]   (Node 24+ runs .ts directly)
-// Reads the chats' records, Rex's status of each, their changes and pull requests, and Claude usage.
+// Reads the chats' records, Rex's status of each, their changes and pull requests, Claude and Codex usage, and the
+// projects' boards.
 // Drawing is in view.ts; press ? in the pane for the keys.
 import { execFile } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
-import { type Agent as Chat, checkoutOf, DIR, folderOf, isPaused, type LogEntry, listAgents, loadAgent, plain, projectOf, readLog, repoRoot, setPaused } from "./bus.ts";
+import { type Column, moveGoal, readBoard } from "./board.ts";
+import { type Agent as Chat, allAgents, checkoutOf, DIR, folderOf, isPaused, type LogEntry, listAgents, loadAgent, plain, projectOf, readLog, repoRoot, setPaused } from "./bus.ts";
 import { type Changes, changesIn } from "./changes.ts";
 import { isWatching, type Plan, type PullState, planNext, pullState, unwatch, watch } from "./pulls.ts";
 import { goToBlock, needsYou, programStatus, type RexStatus, rex } from "./rex.ts";
@@ -29,8 +31,8 @@ const changes = new Map<string, Changes | undefined>();
 const pulls = new Map<string, PullState | undefined>();
 const projects = new Map<string, string>();
 let messages: LogEntry[] = [];
-let limits: Limit[] = [];
-let usageAt = 0;
+/** The last answer for each provider, so one that cannot be read just now keeps its bars. */
+const usage = new Map<string, { at: number; limits: Limit[] }>();
 let history: { at: number; used: number }[] = [];
 let paused = isPaused();
 
@@ -42,6 +44,13 @@ let selected = "";
 let scroll = 0;
 let note = "";
 let frame = 0;
+/** The project whose board is shown, those Tab goes through, and the chosen goal. */
+let boardOf = "";
+let boards: string[] = [];
+let board: Column[] | undefined;
+let goal = { col: 0, row: 0, title: "" };
+/** The main folder of each chat's project. */
+const roots = new Map<string, string | undefined>();
 let asked: { plan: Plan; at: number; scroll: number; read: boolean } | undefined;
 /** Something the user said yes to is under way. */
 let doing = false;
@@ -62,7 +71,9 @@ function loadChats() {
 		// Started outside any project, a chat is named after the one it works in.
 		const top = projectOf(c).key.startsWith("chat:") ? checkoutOf(folderOf(c)) : undefined;
 		projects.set(c.sessionId, top ? basename(repoRoot(top) ?? top) : projectOf(c).name);
+		roots.set(c.sessionId, repoRoot(folderOf(c)));
 	}
+	if (view === "board") loadBoard();
 	messages = readLog().slice(-200).map(m => ({ ...m, text: oneLine(m.text), fromName: oneLine(m.fromName), toName: oneLine(m.toName) }));
 	paused = isPaused();
 }
@@ -129,18 +140,44 @@ async function loadPull(c: Chat) {
 	}
 }
 
+/** Reads the shown project's board anew and keeps the chosen goal chosen, also when an agent moved it. */
+function loadBoard() {
+	board = readBoard(boardOf);
+	const all = board ?? [];
+	if (all[goal.col]?.goals[goal.row]?.title !== goal.title) {
+		const col = all.findIndex(c => c.goals.some(g => g.title === goal.title));
+		if (col >= 0) goal = { ...goal, col, row: all[col].goals.findIndex(g => g.title === goal.title) };
+	}
+	choose(goal.col, goal.row);
+}
+function choose(col: number, row: number) {
+	const c = Math.max(0, Math.min((board?.length ?? 1) - 1, col));
+	const r = Math.max(0, Math.min((board?.[c]?.goals.length ?? 1) - 1, row));
+	goal = { col: c, row: r, title: board?.[c]?.goals[r]?.title ?? "" };
+}
+
+const PROVIDERS: Record<string, string> = { anthropic: "Claude", "openai-codex": "Codex" };
+const WINDOWS: Record<string, string> = { "5h": "5 h", "7d": "week" };
+type Report = { provider: string; limits?: { id: string; amount: { usedFraction: number }; window?: { id?: string; label?: string; resetsAt?: number }; scope?: { tier?: string } }[] };
 async function loadUsage() {
 	const { promise, resolve } = Promise.withResolvers<string>();
-	execFile(OMP, ["usage", "--json", "--provider", "anthropic"], { windowsHide: true, timeout: 60_000, encoding: "utf8", maxBuffer: 4 << 20 }, (_e, out) => resolve(out ?? ""));
+	execFile(OMP, ["usage", "--json"], { windowsHide: true, timeout: 60_000, encoding: "utf8", maxBuffer: 4 << 20 }, (_e, out) => resolve(out ?? ""));
 	try {
-		const data = JSON.parse(await promise) as { reports?: { limits?: { id: string; amount: { usedFraction: number }; window?: { resetsAt?: number } }[] }[] };
-		const next = (data.reports ?? []).flatMap(r => (r.limits ?? []).map(l => ({ id: l.id, used: l.amount.usedFraction, resetsAt: l.window?.resetsAt ?? null })));
-		if (!next.length) return;
-		limits = next;
-		usageAt = Date.now();
-		const five = next.find(l => l.id.endsWith(":5h"));
-		if (!five) return;
-		history = [...history, { at: usageAt, used: five.used }].filter(h => usageAt - h.at < 5 * 3600_000).slice(-300);
+		const data = JSON.parse(await promise) as { reports?: Report[] };
+		const at = Date.now();
+		for (const [provider, who] of Object.entries(PROVIDERS)) {
+			const next = (data.reports ?? []).filter(r => r.provider === provider).flatMap(r => r.limits ?? []).map(l => {
+				const tier = l.scope?.tier;
+				return { id: l.id, name: oneLine(`${tier ? tier[0].toUpperCase() + tier.slice(1) : who} ${WINDOWS[l.window?.id ?? ""] ?? l.window?.label ?? ""}`), used: l.amount.usedFraction, resetsAt: l.window?.resetsAt ?? null };
+			});
+			if (next.length) usage.set(provider, { at, limits: next });
+			// Signed out, most likely.
+			else if (at - (usage.get(provider)?.at ?? at) > 3600_000) usage.delete(provider);
+		}
+		const five = usage.get("anthropic");
+		const used = five?.at === at && five.limits.find(l => l.id === "anthropic:5h")?.used;
+		if (typeof used !== "number") return;
+		history = [...history, { at, used }].filter(h => at - h.at < 5 * 3600_000).slice(-300);
 		writeFileSync(HISTORY, JSON.stringify(history));
 	} catch {}
 }
@@ -187,8 +224,17 @@ function draw() {
 		rows,
 		selected: beside ?? selected,
 		scroll,
-		limits,
-		usageAt,
+		board: view !== "board" ? undefined : {
+			project: basename(boardOf),
+			at: boards.indexOf(boardOf),
+			of: boards.length,
+			columns: board?.map(c => ({ name: c.name, goals: c.goals.map(g => ({ ...g, chats: workingOn(g.title).map(toRow) })) })),
+			col: goal.col,
+			row: goal.row,
+		},
+		// In the order of PROVIDERS; the age shown is that of the oldest.
+		limits: Object.keys(PROVIDERS).flatMap(p => usage.get(p)?.limits ?? []),
+		usageAt: Math.min(...[...usage.values()].map(u => u.at)),
 		history: history.map(h => h.used),
 		paused,
 		messages,
@@ -304,6 +350,50 @@ async function goNext() {
 	await go(next);
 }
 
+// ───────────────────────── the board ─────────────────────────
+const workingOn = (title: string) => chats.filter(c => c.card === title && roots.get(c.sessionId) === boardOf);
+function openBoard() {
+	const c = picked();
+	const here = c && roots.get(c.sessionId);
+	// Closed chats count too, so a project's board can be read while nobody works on it.
+	const known = new Set(allAgents().map(a => repoRoot(folderOf(a))).filter(r => r !== undefined && readBoard(r) !== undefined) as string[]);
+	boards = [...(here ? [here] : []), ...[...known].filter(r => r !== here).toSorted()];
+	if (!boards.length) return tell("Choose a chat that works in a git repository; its project's board opens here.");
+	show("board");
+	showBoard(boards[0]);
+}
+function showBoard(root: string) {
+	if (boardOf !== root) goal = { col: 0, row: 0, title: "" };
+	boardOf = root;
+	loadBoard();
+}
+function moveCard(cols: number, rows: number) {
+	const to = board?.[goal.col + cols];
+	const row = cols ? 0 : goal.row + rows;
+	if (!to || !goal.title || row < 0 || row >= to.goals.length + (cols ? 1 : 0)) return;
+	try {
+		moveGoal(boardOf, goal.title, to.name, row);
+	} catch (e) {
+		tell(e instanceof Error ? e.message : String(e));
+	}
+	loadBoard();
+}
+/** Keys that mean something else on the board. Returns false for the others. */
+function onBoardKey(k: string): boolean {
+	const by: Record<string, [number, number]> = { "[A": [0, -1], "[B": [0, 1], "[C": [1, 0], "[D": [-1, 0], "[1;2A": [0, -1], "[1;2B": [0, 1], "[1;2C": [1, 0], "[1;2D": [-1, 0], h: [-1, 0], j: [0, 1], k: [0, -1], l: [1, 0] };
+	const step = by[k.replace("\x1b", "").toLowerCase()] ?? by[k.replace("\x1b", "")];
+	if (step) {
+		if (k.includes(";2") || /^[HJKL]$/.test(k)) moveCard(...step);
+		else choose(goal.col + step[0], goal.row + step[1]);
+	} else if (k === "\t") showBoard(boards[(boards.indexOf(boardOf) + 1) % boards.length]);
+	else if (k === "\r") {
+		const c = workingOn(goal.title)[0];
+		if (c) void go(c);
+		else tell("No open chat works on this goal.");
+	} else return false;
+	return true;
+}
+
 function quit() {
 	process.stdout.write("\x1b[?1000l\x1b[?1006l\x1b[?25h\x1b[?1049l");
 	process.exit(0);
@@ -344,7 +434,12 @@ function onKey(k: string) {
 		else if (k === "\x1b" || k === "n" || k === "q") asked = undefined;
 		return draw();
 	}
+	if (view === "board" && onBoardKey(k)) return draw();
 	switch (k) {
+		case "b":
+			if (view === "board") show("list");
+			else openBoard();
+			break;
 		case "q":
 			// Leaving now could stop it half way.
 			if (doing) return;
@@ -415,10 +510,12 @@ function onKey(k: string) {
 function onMouse(b: number, x: number, y: number, press: boolean) {
 	if (b === 64 || b === 65) {
 		if (asked) asked.scroll = Math.max(0, asked.scroll + (b === 64 ? -1 : 1));
+		else if (view === "board") choose(goal.col, goal.row + (b === 64 ? -1 : 1));
 		else move(b === 64 ? -1 : 1);
 	} else if (b === 0 && press) {
 		const hit = drawn.hits.find(r => y === r.y && x >= r.x1 && x <= r.x2);
 		if (hit?.key) return onKey(hit.key);
+		if (hit?.goal && !asked) choose(hit.goal.col, hit.goal.row);
 		if (hit?.id && !asked) {
 			selected = hit.id;
 			show("details");
@@ -430,7 +527,7 @@ function onMouse(b: number, x: number, y: number, press: boolean) {
 process.stdin.setRawMode?.(true);
 process.stdin.setEncoding("utf8");
 process.stdin.on("data", (data: string) => {
-	const re = /\x1b\[<(\d+);(\d+);(\d+)([Mm])|\x1b\[(?:[A-D]|\d+~)|\x1b|[^\x1b]/g;
+	const re = /\x1b\[<(\d+);(\d+);(\d+)([Mm])|\x1b\[(?:(?:1;2)?[A-D]|\d+~)|\x1b|[^\x1b]/g;
 	for (const m of data.matchAll(re)) {
 		if (m[1] !== undefined) onMouse(Number(m[1]), Number(m[2]), Number(m[3]), m[4] === "M");
 		else onKey(m[0]);

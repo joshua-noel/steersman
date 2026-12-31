@@ -20,4 +20,15 @@ export const rows: Row[] = [
 	row("6", { title: "Notes on the parity research", project: "no project" }),
 	row("7", { title: "日本語の説明を追加 🎉 and a very long chat name that will not fit in any narrow pane at all", kind: "codex", project: "whiteboard", pull: pull({ number: 88, state: "MERGED", title: "Add descriptions" }) }),
 ];
-export const screen = (o: Partial<Screen>): Screen => ({ w: 80, h: 34, now, frame: 0, view: "list", rows, selected: "1", scroll: 0, limits: [{ id: "anthropic:5h", used: 0.24, resetsAt: now + 80 * 60_000 }, { id: "anthropic:7d", used: 0.84, resetsAt: now + 3.4 * 86400_000 }, { id: "anthropic:7d:fable", used: 0.18, resetsAt: now + 3.4 * 86400_000 }], usageAt: now, history: Array.from({ length: 60 }, (_, i) => 0.02 + (i / 60) ** 2 * 0.22), paused: false, messages: msgs, note: "", ...o });
+const goal = (title: string, notes: string[] = [], ...ids: string[]) => ({ title, notes, chats: rows.filter(r => ids.includes(r.id)) });
+export const board = (o: Partial<NonNullable<Screen["board"]>> = {}): NonNullable<Screen["board"]> => ({
+	project: "sunday-market", at: 0, of: 2, col: 2, row: 0,
+	columns: [
+		{ name: "Later", goals: Array.from({ length: 9 }, (_, i) => goal(`Goal ${i + 1} for later`, ["A note about it"])) },
+		{ name: "Next", goals: [goal("Sellers manage their own stock"), goal("日本語の目標 🎉 with a very long title that has to be wrapped over several lines")] },
+		{ name: "Doing", goals: [goal("Checkout nobody abandons", ["Done when 9 of 10 carts are paid for", "Starts with the order totals"], "1", "2"), goal("Orders as files", [], "5")] },
+		{ name: "Done", goals: [] },
+	],
+	...o,
+});
+export const screen = (o: Partial<Screen>): Screen => ({ w: 80, h: 34, now, frame: 0, view: "list", rows, selected: "1", scroll: 0, limits: [{ id: "anthropic:5h", name: "Claude 5 h", used: 0.24, resetsAt: now + 80 * 60_000 }, { id: "anthropic:7d", name: "Claude week", used: 0.84, resetsAt: now + 3.4 * 86400_000 }, { id: "anthropic:7d:fable", name: "Fable week", used: 0.18, resetsAt: now + 3.4 * 86400_000 }, { id: "openai-codex:primary", name: "Codex 5 h", used: 1, resetsAt: now + 150 * 60_000 }, { id: "openai-codex:secondary", name: "Codex week", used: 0.16, resetsAt: now + 6.4 * 86400_000 }], usageAt: now, history: Array.from({ length: 60 }, (_, i) => 0.02 + (i / 60) ** 2 * 0.22), paused: false, messages: msgs, note: "", ...o });

@@ -63,6 +63,8 @@ export type Agent = {
 	starting?: boolean;
 	title: string;
 	goal: string;
+	/** The larger goal on the project's board (board.ts) that this chat works toward, by its title. */
+	card?: string;
 	plan: Phase[];
 	jobs: Job[];
 	busy?: boolean;
@@ -136,7 +138,8 @@ export const isOpen = (a: Agent | undefined): boolean => !!a && alive(a.pid) && 
 /** Chats opened before messages existed are listed, but nothing in them would pick a message up. */
 const canReceive = (a: Agent) => !!(a.beats || a.starting);
 
-export function listAgents(): Agent[] {
+/** Every chat there is a record of, closed ones too. */
+export function allAgents(): Agent[] {
 	let names: string[] = [];
 	try {
 		names = readdirSync(DIR);
@@ -144,8 +147,9 @@ export function listAgents(): Agent[] {
 	return names
 		.filter(n => n.endsWith(".json"))
 		.map(n => readJson<Agent>(join(DIR, n)))
-		.filter((a): a is Agent => !!a && typeof a.sessionId === "string" && isOpen(a));
+		.filter((a): a is Agent => !!a && typeof a.sessionId === "string");
 }
+export const listAgents = (): Agent[] => allAgents().filter(isOpen);
 
 /** Short name to address an agent by. Session ids share their first characters, so use the last ones. */
 export const handle = (a: { sessionId: string }) => a.sessionId.slice(-6);

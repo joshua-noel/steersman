@@ -1,7 +1,7 @@
 // Runs the omp extension against a stand-in for omp, so its rules do not depend on what a model does.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, beforeEach, type TestContext, test } from "node:test";
@@ -74,6 +74,26 @@ function asker(): Agent {
 	return a;
 }
 const ask = async (from: Agent, to: string, text = "question") => (await bus.send(from, bus.loadAgent(to) as Agent, text, async () => assert.fail("same project"))).id;
+
+test("set_goal names the board's goals, links the chat to one and moves it", async t => {
+	const project = join(root, "boarded");
+	mkdirSync(join(project, ".git"), { recursive: true });
+	mkdirSync(join(project, "docs"));
+	writeFileSync(join(project, "docs", "board.md"), "## Next\n\n- Calendar\n- Studio\n\n## Doing\n\n## Done\n");
+	const chat = fakeOmp(t, "chat-board01");
+	await chat.emit("session_start");
+	const card = () => bus.loadAgent("chat-board01")?.card;
+	assert.match(await chat.call("set_goal", { goal: "g", folder: project }), /Next: Calendar; Studio.*board_goal/);
+	assert.match(await chat.call("set_goal", { goal: "g", board_goal: "Film" }), /No single goal/);
+	assert.equal(card(), undefined);
+	assert.match(await chat.call("set_goal", { goal: "g", board_goal: "calendar", column: "doing" }), /"Calendar" on the board, now in doing/);
+	assert.equal(card(), "Calendar");
+	assert.equal(readFileSync(join(project, "docs", "board.md"), "utf8"), "## Next\n\n- Studio\n\n## Doing\n\n- Calendar\n\n## Done\n");
+	assert.match(await chat.call("set_goal", { goal: "g", column: "Shipped" }), /not moved: The board has no column "Shipped"/);
+	assert.equal(card(), "Calendar");
+	await chat.call("set_goal", { goal: "g", board_goal: "" });
+	assert.equal(card(), undefined);
+});
 
 test("a question is delivered, and only what answer_agent gets is sent back", async t => {
 	const chat = fakeOmp(t, "chat-aaaa01");

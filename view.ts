@@ -28,13 +28,16 @@ export type Row = {
 	watched?: boolean;
 	messages: LogEntry[];
 };
-export type Limit = { id: string; used: number; resetsAt: number | null };
+export type Limit = { id: string; name: string; used: number; resetsAt: number | null };
+/** The project's larger goals. `columns` is missing when it has no board. */
+export type Board = { project: string; at: number; of: number; columns?: { name: string; goals: { title: string; notes: string[]; chats: Row[] }[] }[]; col: number; row: number };
 export type Screen = {
 	w: number;
 	h: number;
 	now: number;
 	frame: number;
-	view: "list" | "details" | "messages" | "keys";
+	view: "list" | "details" | "messages" | "keys" | "board";
+	board?: Board;
 	/** Show only the chat beside the pane. */
 	only?: boolean;
 	rows: Row[];
@@ -50,7 +53,7 @@ export type Screen = {
 	/** `read`: the user has seen all of it, so it can be answered. */
 	confirm?: { title: string; lines: string[]; scroll: number; read: boolean };
 };
-export type Hit = { x1: number; x2: number; y: number; id?: string; key?: string };
+export type Hit = { x1: number; x2: number; y: number; id?: string; key?: string; goal?: { col: number; row: number } };
 export type Drawn = { lines: string[]; hits: Hit[]; /** The furthest the open view can scroll. */ maxScroll: number; /** The same for the question, and how many of its lines fit. */ confirmScroll: number; confirmRoom: number };
 
 // ───────────────────────── text ─────────────────────────
@@ -216,7 +219,7 @@ const steps = (r: Row) => r.plan.flatMap(p => p.tasks).filter(t => t.status !== 
 function progress(r: Row, w: number): string {
 	const all = steps(r);
 	const [done, total, what] = all.length ? [all.filter(t => FINISHED[t.status]).length, all.length, "steps"] : [r.team.filter(h => h.state !== "running").length, r.team.length, "agents"];
-	return total ? cut(`${bar(done / total, Math.min(16, Math.max(6, Math.floor(w / 4))), false)} ${done}/${total} ${dim(what)}`, w) : "";
+	return total ? cut(`${bar(done / total, Math.min(16, Math.max(6, Math.floor(w / 4))), false)} ${done}/${total}${w < 20 ? "" : ` ${dim(what)}`}`, w) : "";
 }
 function helperLine(h: Helper, s: Screen, w: number): string {
 	const sign = h.state === "running" ? cyan(spin(s)) : h.state === "done" ? green("✓") : red("✗");
@@ -303,6 +306,59 @@ function cards(s: Screen, h: number): { lines: string[]; hits: Hit[] } {
 	return { lines, hits: kept };
 }
 
+/** Cards below each other, from the first one that keeps the chosen card whole, with a count of the hidden ones. */
+function stack(blocks: string[][], chosen: number, h: number): { lines: string[]; tops: Map<number, number> } {
+	const last = blocks.length - 1;
+	let first = 0;
+	while (first < chosen && blocks.slice(first, chosen + 1).flat().length + (first ? 1 : 0) + (chosen < last ? 1 : 0) > h) first++;
+	const lines = first ? [dim(`↑ ${first} more`)] : [];
+	const tops = new Map<number, number>();
+	let i = first;
+	for (; i <= last; i++) {
+		const room = h - lines.length - (i < last ? 1 : 0);
+		if (blocks[i].length > room && i > first) break;
+		tops.set(i, lines.length);
+		lines.push(...blocks[i].slice(0, Math.max(0, room)));
+	}
+	if (i <= last) lines.push(dim(`↓ ${last + 1 - i} more`));
+	return { lines: lines.slice(0, h), tops };
+}
+
+/** Narrower columns than this are unreadable, so then only some stand side by side, around the chosen one. */
+const COLUMN = 19;
+function boardView(b: Board, s: Screen, h: number): { lines: string[]; hits: Hit[] } {
+	const where = b.of > 1 ? dim(`${b.at + 1} of ${b.of} projects`) : "";
+	const title = `${pad(cut(bold(b.project), s.w - width(where) - 1), s.w - width(where))}${where}`;
+	if (!b.columns?.length) {
+		const how = b.columns ? "docs/board.md has no columns yet. Give it headings such as ## Later, ## Next, ## Doing and ## Done, with one list item for each goal." : `No board yet. Ask a chat in this project to "draft docs/board.md from our plans": headings such as ## Later, ## Next, ## Doing and ## Done become columns, and list items become goals.`;
+		return { lines: [title, ...box(wrap(how, s.w - 4).map(dim), s.w, FAINT)].slice(0, h), hits: [] };
+	}
+	const n = b.columns.length;
+	const side = Math.max(1, Math.min(n, Math.floor((s.w + 1) / (COLUMN + 1))));
+	const w = Math.floor((s.w - (side - 1)) / side);
+	const from = Math.max(0, Math.min(n - side, b.col - Math.floor((side - 1) / 2)));
+	const hits: Hit[] = [];
+	const shown = b.columns.slice(from, from + side).map((c, k) => {
+		const col = from + k;
+		const name = `${k === 0 && from ? "‹ " : ""}${c.name} ${c.goals.length}${k === side - 1 && from + side < n ? " ›" : ""}`;
+		const blocks = c.goals.map((g, row) => {
+			const on = col === b.col && row === b.row;
+			const lines = wrap(g.title, w - 4).map(l => (on ? bold(l) : l));
+			// The chosen goal opens up; the others show the start of their notes.
+			lines.push(...(on ? g.notes.flatMap(t => wrap(t, w - 4)) : g.notes.slice(0, 1).map(t => cut(t, w - 4))).map(dim));
+			for (const r of g.chats) lines.push(cut(`${mark(r, s)} ${r.title}`, w - 4), ...[progress(r, w - 4)].filter(Boolean));
+			return box(lines, w, on ? "brand" : FAINT);
+		});
+		const { lines, tops } = stack(blocks, col === b.col ? b.row : 0, Math.max(0, h - 2));
+		for (const [row, top] of tops) for (let y = top; y < Math.min(lines.length, top + blocks[row].length); y++) hits.push({ x1: k * (w + 1) + 1, x2: k * (w + 1) + w, y: y + 3, goal: { col, row } });
+		const color = brand(col / Math.max(1, n - 1));
+		return [cut(col === b.col ? fg(color, bold(name)) : fg(color, name), w), ...lines];
+	});
+	const lines = [title];
+	for (let y = 0; y < Math.max(...shown.map(c => c.length)); y++) lines.push(shown.map(c => pad(c[y] ?? "", w)).join(" "));
+	return { lines: lines.slice(0, h), hits: hits.filter(x => x.y <= h) };
+}
+
 function messageLines(entries: LogEntry[], s: Screen, w: number): string[] {
 	const name = (id: string, then: string) => s.rows.find(r => r.id === id)?.title ?? then;
 	return entries.flatMap(m => [
@@ -358,7 +414,6 @@ export function detailLines(r: Row | undefined, s: Screen, w: number): string[] 
 	return out;
 }
 
-const NAMES: Record<string, string> = { "anthropic:5h": "5 hours", "anthropic:7d": "Week", "anthropic:7d:fable": "Fable week" };
 /** A heavy line in the Rex colours for the used part, a faint one for the rest. */
 function bar(frac: number, w: number, warn = frac >= 0.8): string {
 	const filled = Math.round(Math.max(0, Math.min(1, frac)) * w);
@@ -373,15 +428,15 @@ function spark(values: number[], w: number): string {
 	return v.map((x, i) => fg(brand(i / Math.max(1, v.length - 1)), "▁▂▃▄▅▆▇█"[Math.max(0, Math.min(7, Math.floor((x / top) * 7.99)))])).join("");
 }
 function usagePanel(s: Screen, w: number): string[] {
-	if (!s.limits.length) return box([dim("Reading Claude usage…")], w, "brand", bold(gradient("Usage")));
+	if (!s.limits.length) return box([dim("Reading usage…")], w, "brand", bold(gradient("Usage")));
 	const inner = w - 4;
-	const name = 11;
+	const name = 12;
 	const long = Math.max(4, inner - name - 14);
-	const lines = s.limits.map(l => {
+	const lines = s.limits.flatMap(l => {
 		const pct = `${Math.round(l.used * 100)}%`.padStart(4);
-		return `${pad(NAMES[l.id] ?? l.id, name)}${bar(l.used, long)} ${l.used >= 0.9 ? red(bold(pct)) : l.used >= 0.8 ? yellow(bold(pct)) : pct} ${dim(l.resetsAt ? duration(l.resetsAt - s.now) : "")}`;
+		const line = `${pad(cut(l.name, name - 1), name)}${bar(l.used, long)} ${l.used >= 0.9 ? red(bold(pct)) : l.used >= 0.8 ? yellow(bold(pct)) : pct} ${dim(l.resetsAt ? duration(l.resetsAt - s.now) : "")}`;
+		return l.id === "anthropic:5h" && s.history.length > 1 && s.h >= 24 ? [line, `${dim(pad("  last 5 h", name))}${spark(s.history, long)}`] : [line];
 	});
-	if (s.history.length > 1 && s.h >= 24) lines.push(`${dim(pad("last 5 h", name))}${spark(s.history, long)}`);
 	const old = s.now - s.usageAt;
 	return box(lines, w, "brand", bold(gradient("Usage")), old > 5 * 60_000 ? yellow(`read ${duration(old)} ago`) : "");
 }
@@ -414,6 +469,10 @@ export const KEYS: [string, string][] = [
 	["w", "watch its pull request, or stop watching"],
 	["o", "open its pull request in the browser"],
 	["", ""],
+	["b", "board of the project's larger goals, and back"],
+	["⇧Arrow", "on the board: move the goal (or H J K L)"],
+	["Tab", "on the board: the next project"],
+	["", ""],
 	["m", "messages between agents"],
 	["s", "stop messages between agents, or allow them"],
 	["Tab", "only the chat beside this pane, or all"],
@@ -424,7 +483,14 @@ export const KEYS: [string, string][] = [
 function footer(s: Screen, w: number, row: Row | undefined): { text: string; hits: Hit[] } {
 	const keys: [string, string, string][] = [];
 	if (s.view === "keys" || s.view === "messages") keys.push(["Esc", "back", "\x1b"]);
-	else {
+	else if (s.view === "board") {
+		const goal = s.board?.columns?.[s.board.col]?.goals[s.board.row];
+		keys.push(["Esc", "back", "\x1b"]);
+		// Not a key to click: it needs a direction.
+		if (goal) keys.push(["⇧Arrow", "move", ""]);
+		if (goal?.chats.length) keys.push(["Enter", "go", "\r"]);
+		if (s.board && s.board.of > 1) keys.push(["Tab", "next project", "\t"]);
+	} else {
 		if (row && !s.only) keys.push(["Enter", "go", "\r"]);
 		if (s.view === "list" && row && !s.only) keys.push(["Space", "details", " "]);
 		if (s.view === "details" && !s.only) keys.push(["Esc", "back", "\x1b"]);
@@ -434,6 +500,7 @@ function footer(s: Screen, w: number, row: Row | undefined): { text: string; hit
 			if (step) keys.push(["p", step, "p"]);
 		}
 		if (s.rows.some(r => r.state === "blocked")) keys.push(["n", "next", "n"]);
+		keys.push(["b", "board", "b"]);
 	}
 	// The way to every other key always fits.
 	const last: [string, string, string] = ["?", "keys", "?"];
@@ -471,8 +538,8 @@ export function draw(s: Screen): Drawn {
 	const w = s.w;
 	const row = s.rows.find(r => r.id === s.selected);
 	const hits: Hit[] = [];
-	// On a very short pane the chats matter more than the usage.
-	const usage = s.h >= 18 ? usagePanel(s, w) : [];
+	// On a very short pane the chats matter more than the usage. The board needs all the room.
+	const usage = s.h >= 18 && s.view !== "board" ? usagePanel(s, w) : [];
 	const top = [header(s, w), ...usage, ...(s.paused ? [yellow(cut("Messages between agents are stopped. Press s to allow them.", w))] : [])];
 
 	const foot = footer(s, w, row);
@@ -505,7 +572,7 @@ export function draw(s: Screen): Drawn {
 	else if (view === "messages") body = scrolled(box(s.messages.length ? messageLines(s.messages.toReversed(), s, w - 4) : wrap("None yet. Ask a chat to work with another one, or to start a Codex or omp agent.", w - 4).map(dim), w, FAINT, bold(gradient("Messages between agents"))), w);
 	else if (view === "details") body = scrolled(detailLines(row, s, w), w);
 	else {
-		const list = cards(s, room);
+		const list = view === "board" && s.board ? boardView(s.board, s, room) : cards(s, room);
 		body = list.lines;
 		for (const x of list.hits) hits.push({ ...x, y: top.length + x.y });
 	}
