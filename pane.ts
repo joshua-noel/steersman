@@ -5,6 +5,7 @@
 import { execFile } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
+import { withdrawAlert } from "./alert.ts";
 import { type Column, moveGoal, readBoard } from "./board.ts";
 import { type Agent as Chat, allAgents, checkoutOf, DIR, folderOf, isPaused, type LogEntry, listAgents, loadAgent, plain, projectOf, readLog, repoRoot, setPaused } from "./bus.ts";
 import { type Changes, changesIn } from "./changes.ts";
@@ -428,6 +429,7 @@ function onNoticeKey(k: string): boolean {
 		else tell("That chat has closed.");
 	} else if (k === "x" && all[at]) {
 		clearNotice(notice);
+		void withdrawAlert(notice);
 		notices = notices.filter(n => n.id !== notice);
 		notice = (all[at + 1] ?? all[at - 1])?.id ?? "";
 		if (!notice) show("list");

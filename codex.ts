@@ -9,6 +9,7 @@ import { homedir } from "node:os";
 import { basename, dirname, join, relative } from "node:path";
 import { createInterface } from "node:readline";
 import { type Agent, answer, askText, box, DIR, findAgent, findProject, isPaused, lateReplyText, LIMITS, loadAgent, nameOf, openAsks, plain, readLog, refuseAll, refuseStarted, type Reply, saveAgent, send, settleLost, takeFromUser, takeNext, takeReply, waitingReplies, repoRoot, writeJson } from "./bus.ts";
+import { alertUser } from "./alert.ts";
 import { BOARD, readBoard } from "./board.ts";
 import { leaveNotice, noticeLeft } from "./notices.ts";
 import { checkWatch } from "./pulls.ts";
@@ -278,7 +279,7 @@ async function forward(file: string) {
 			const { text, link, replaces } = req.notice;
 			const n = leaveNotice(me, { text: String(text), link: link && String(link), replaces: replaces && String(replaces) });
 			print(dim(`left you a notice: ${n.text}`));
-			return reply({ text: noticeLeft(n) });
+			return reply({ text: `${noticeLeft(n)} ${await alertUser(n)}`.trim() });
 		} catch (e) {
 			return reply({ refused: e instanceof Error ? e.message : String(e) });
 		}

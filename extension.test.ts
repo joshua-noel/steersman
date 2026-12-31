@@ -9,6 +9,7 @@ import type { Agent, Message } from "./bus.ts";
 
 const root = mkdtempSync(join(tmpdir(), "steersman-ext-"));
 process.env.STEERSMAN_DIR = join(root, "data");
+process.env.STEERSMAN_ALERTS = "off";
 // Loaded after STEERSMAN_DIR is set: bus.ts reads it once, and tests must not touch real chats.
 const bus = await import("./bus.ts");
 const { default: steersman } = await import("./extension.ts");

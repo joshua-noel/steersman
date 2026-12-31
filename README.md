@@ -13,6 +13,7 @@ A control room for coding agents inside Rex. A pane shows Claude and Codex usage
 | `changes.ts` | What a chat has changed in its folder. |
 | `board.ts` | A project's larger goals in its `docs/board.md`: reading them and moving one. |
 | `notices.ts` | What chats want you to see: leaving, listing and clearing notices. |
+| `alert.ts` | The Mac notification for each notice. |
 | `pulls.ts` | Pull requests: their state, the next step, and watching. |
 | `view.ts` | Draws the pane; `pane.ts` feeds it and handles keys. |
 
@@ -61,6 +62,8 @@ Data is in `~/.omp/agent/overview/` (`STEERSMAN_DIR` moves it): one record per c
 
 3. Codex, only if you want OpenAI agents: install the `codex` command and run `codex login`.
 
+4. Mac notifications for notices, optional: `brew install terminal-notifier`. Allow it when macOS asks at the first notice, then choose the alert style that stays on screen in System Settings > Notifications > terminal-notifier. macOS leaves that choice to you; otherwise a notification fades after a few seconds into Notification Center.
+
 `node`, `rex` and `omp` must be on `PATH` (the pane also checks the usual Windows and Mac install folders).
 
 ## Use
@@ -105,6 +108,8 @@ Tell a chat "let me know when this is ready, with a link to test it". It then le
 | g | Go to the chat that left it |
 | x | Clear it |
 | i, Esc | Back to the chats |
+
+On a Mac with `terminal-notifier` each notice is also a notification, so you see it while the pane is closed. Clicking it opens the link, or goes to the chat that left it when there is none; the notice stays in the pane. Clearing the notice in the pane removes the notification too. `STEERSMAN_ALERTS=off` turns these off.
 
 A chat can update its own notice, for example when a link has stopped working, but only you clear one. It can have 10 open at once. Links are web addresses only; one to `localhost` works for as long as the chat's server runs.
 
@@ -193,3 +198,4 @@ Moved out of `dotfiles` (where it was `shared/rex-overview`, commit `5bc953d`) o
 
 1. Tests: `npm test` covers the rules in `bus.ts` and the omp side in `extension.ts`. Add a `tsconfig.json` and `@oh-my-pi/pi-coding-agent` as a dev dependency when type checks should run in the repo.
 2. `config.yml` and `init.lua` point at this folder: if you move the clone, update both.
+3. Notifications: choose from what a notice says whether a click opens its link or its chat.

@@ -3,6 +3,7 @@
 // ask, answer and start other agents (bus.ts holds the rules).
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { resolve } from "node:path";
+import { alertUser } from "./alert.ts";
 import { BOARD, describeBoard, findGoal, moveGoal, readBoard } from "./board.ts";
 import { leaveNotice, noticeLeft } from "./notices.ts";
 import { type Agent, answer, askText, box, checkoutOf, describeAgents, findAgent, findProject, folderOf, handle, type Helper, isPaused, lateReplyText, listAgents, LIMITS, loadAgent, type Message, nameOf, type Phase, projectOf, readLog, refuseAll, refuseStarted, repoRoot, saveAgent, send, settleLost, takeFromUser, takeNext, tellAsUser, takeReply, touch, waitingReplies, waitReply, withdraw } from "./bus.ts";
@@ -524,7 +525,8 @@ export default function steersman(pi: ExtensionAPI) {
 		async execute(_id, params) {
 			if (!live) return say("Only the main chat can leave a notice.");
 			try {
-				return say(noticeLeft(leaveNotice(live.agent, params as { text: string; link?: string; replaces?: string })));
+				const n = leaveNotice(live.agent, params as { text: string; link?: string; replaces?: string });
+				return say(`${noticeLeft(n)} ${await alertUser(n)}`.trim());
 			} catch (e) {
 				return say(`No notice left: ${e instanceof Error ? e.message : e}`);
 			}

@@ -2,13 +2,16 @@
 //   node steersman.ts agents                     list open agents
 //   node steersman.ts ask <agent> <text> --as <id>  (used by Codex) ask an agent and wait for the answer
 //   node steersman.ts notify <text> [--link <url>] [--replaces <id>] --as <id>  (used by Codex) leave the user a notice
+//   node steersman.ts notice <id>                (a click on a Mac notification) open the notice's link, or go to its chat
 //   node steersman.ts next                       go to the chat that has needed you longest
 //   node steersman.ts stop | resume              stop or allow messages between agents
+import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { box, describeAgents, LIMITS, newMessageId, type Reply, setPaused, writeJson } from "./bus.ts";
-import { goNext } from "./rex.ts";
+import { box, describeAgents, LIMITS, listAgents, newMessageId, type Reply, setPaused, writeJson } from "./bus.ts";
+import { listNotices } from "./notices.ts";
+import { goNext, goToBlock } from "./rex.ts";
 
 const [command, ...rest] = process.argv.slice(2);
 const option = (name: string) => {
@@ -27,6 +30,16 @@ async function notify() {
 	const notice = { link: option("--link"), replaces: option("--replaces"), text: rest.join(" ") };
 	if (!me || !notice.text) throw new Error('Usage: node steersman.ts notify "<text>" [--link <url>] [--replaces <notice id>] --as <your id>');
 	await throughHost(me, { notice });
+}
+/** The notice's link, or the chat that left it when it has none. */
+async function openNotice(id: string) {
+	const n = listNotices().find(x => x.id === id);
+	// Not through Rex: outside one of its panes that takes seconds, and the click was on this computer.
+	if (n?.link) return void execFileSync("open", [n.link]);
+	// Rex first: going to the chat can take seconds after it is already in view.
+	execFileSync("open", ["-b", "com.superlogical.rex"]);
+	const block = listAgents().find(a => a.sessionId === n?.from)?.rexBlock;
+	if (block) await goToBlock(block);
 }
 async function throughHost(me: string, request: object) {
 	const id = newMessageId();
@@ -51,6 +64,7 @@ try {
 	if (command === "agents") console.log(describeAgents(me));
 	else if (command === "ask") await ask();
 	else if (command === "notify") await notify();
+	else if (command === "notice") await openNotice(rest[0]);
 	else if (command === "next") console.log(await goNext());
 	else if (command === "stop" || command === "resume") {
 		setPaused(command === "stop");
