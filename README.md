@@ -1,21 +1,22 @@
 # steersman
 
-A control room for coding agents inside Rex. A pane shows Claude and Codex usage and every open omp and Codex chat: who needs you, one-line goal, plan progress and running subagents. A board shows each project's larger goals. Chats can ask each other questions, and start new agents in their own git worktrees. **Ctrl+Shift+H** opens it to the right of the current pane, or closes it. Any key works; avoid ones other apps grab system-wide (AMD Radeon Software takes Ctrl+Shift+O, E, G, S and others by default).
+A control room for coding agents inside Rex. A pane shows Claude and Codex usage and every open omp and Codex chat: who needs you, one-line goal, plan progress and running subagents. A board shows each project's larger goals. Chats leave notices, such as "ready to test" with a link, that stay until you clear them. Chats can ask each other questions, and start new agents in their own git worktrees. **Ctrl+Shift+H** opens it to the right of the current pane, or closes it. Any key works; avoid ones other apps grab system-wide (AMD Radeon Software takes Ctrl+Shift+O, E, G, S and others by default).
 
 | File | What it is |
 |---|---|
 | `pane.ts` | The pane. Node 24 or newer runs it directly (`node pane.ts --anchor <block>`). |
-| `extension.ts` | omp extension. Records each main chat for the pane, delivers messages to it, and adds the tools `set_goal`, `list_agents`, `ask_agent`, `answer_agent`, `start_agent`, `review_changes` and `watch_pull_request` (hidden from subagents) and the `/project` command. |
+| `extension.ts` | omp extension. Records each main chat for the pane, delivers messages to it, and adds the tools `set_goal`, `notify_user`, `list_agents`, `ask_agent`, `answer_agent`, `start_agent`, `review_changes` and `watch_pull_request` (hidden from subagents) and the `/project` command. |
 | `codex.ts` | A Codex chat in a Rex pane that other agents can talk to. Runs the official `codex` command, one turn at a time, restricted to its folder whatever `~/.codex/config.toml` says. |
-| `steersman.ts` | Command: `agents`, `ask` (used by Codex), `next`, `stop`, `resume`. |
+| `steersman.ts` | Command: `agents`, `ask` and `notify` (used by Codex), `next`, `stop`, `resume`. |
 | `bus.ts` | Shared core: agent records, the rules, messages and their log. |
 | `start.ts`, `rex.ts` | Opening agents and reviews in new tabs; talking to Rex. |
 | `changes.ts` | What a chat has changed in its folder. |
 | `board.ts` | A project's larger goals in its `docs/board.md`: reading them and moving one. |
+| `notices.ts` | What chats want you to see: leaving, listing and clearing notices. |
 | `pulls.ts` | Pull requests: their state, the next step, and watching. |
 | `view.ts` | Draws the pane; `pane.ts` feeds it and handles keys. |
 
-Data is in `~/.omp/agent/overview/` (`STEERSMAN_DIR` moves it): one record per chat, messages under `mail/`.
+Data is in `~/.omp/agent/overview/` (`STEERSMAN_DIR` moves it): one record per chat, messages under `mail/`, notices under `notices/`.
 
 ## Install
 
@@ -75,6 +76,7 @@ Data is in `~/.omp/agent/overview/` (`STEERSMAN_DIR` moves it): one record per c
 | p | Pull request: open, push, merge or clean up, whichever comes next |
 | w | Watch the pull request, or stop watching |
 | o | Open the pull request in the browser |
+| i | Notices the chats left for you, and back |
 | b | Board of the project's larger goals, and back |
 | m | Messages between agents |
 | s | Stop messages between agents, or allow them again |
@@ -84,11 +86,27 @@ Data is in `~/.omp/agent/overview/` (`STEERSMAN_DIR` moves it): one record per c
 
 The mouse works too: click a chat, a key at the bottom, or an answer. Cards sort needs-you first (longest waiting on top), then failed, working, done, idle. Two columns when the pane is 119 columns or wider. In the details, ← goes back too.
 
-**Usage.** Claude's and Codex's limits, as omp reads them. Codex shows once you have signed in to ChatGPT in omp (`/login`).
+**Usage.** Claude's and Codex's limits, as omp reads them. The colour of a name says whose limit it is: Claude, a Claude model with its own limit such as Fable, or Codex. Codex shows once you have signed in to ChatGPT in omp (`/login`).
 
 **Steps and agents.** A working chat's card shows its todo list around the current step, and its subagents: running, finished or failed. Codex chats show the plan Codex makes. A chat that makes no list has none to show; omp chats are asked to keep one for work of three or more steps. The list of subagents starts afresh when you write to the chat.
 
 **Which folder.** Changes, reviews and pull requests are about the checkout a chat is working in, not where it was started. That is the folder you named with `/project`, else the one the chat named with `set_goal` or edits files in (it takes three edits in a row to move to another). Edits made through shell commands or scripts are not noticed; name the folder then. This is never used for permissions between projects.
+
+## Notices
+
+Tell a chat "let me know when this is ready, with a link to test it". It then leaves a notice at the top of the pane, which stays there, also after the chat or the pane closes, until you clear it. In the details of a chat, or with Tab on only the chat beside the pane, you see only the notices of that chat's project. On a short pane they are one line.
+
+**i**, or a click on a notice, shows them all, by project:
+
+| Key | What it does |
+|---|---|
+| ↑↓ / jk | Choose a notice |
+| Enter | Open its link in the browser; so does a click on the chosen notice |
+| g | Go to the chat that left it |
+| x | Clear it |
+| i, Esc | Back to the chats |
+
+A chat can update its own notice, for example when a link has stopped working, but only you clear one. It can have 10 open at once. Links are web addresses only; one to `localhost` works for as long as the chat's server runs.
 
 ## The board
 

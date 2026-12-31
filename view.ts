@@ -31,13 +31,18 @@ export type Row = {
 export type Limit = { id: string; name: string; used: number; resetsAt: number | null };
 /** The project's larger goals. `columns` is missing when it has no board. */
 export type Board = { project: string; at: number; of: number; columns?: { name: string; goals: { title: string; notes: string[]; chats: Row[] }[] }[]; col: number; row: number };
+/** Something a chat wants the user to see. `open`: that chat still is. */
+export type Note = { id: string; chat: string; open: boolean; project: string; text: string; link?: string; at: number };
 export type Screen = {
 	w: number;
 	h: number;
 	now: number;
 	frame: number;
-	view: "list" | "details" | "messages" | "keys" | "board";
+	view: "list" | "details" | "messages" | "keys" | "board" | "notices";
 	board?: Board;
+	notices: Note[];
+	/** The chosen notice. */
+	notice?: string;
 	/** Show only the chat beside the pane. */
 	only?: boolean;
 	rows: Row[];
@@ -45,15 +50,13 @@ export type Screen = {
 	scroll: number;
 	limits: Limit[];
 	usageAt: number;
-	/** How full the 5 hour limit was, oldest first. */
-	history: number[];
 	paused: boolean;
 	messages: LogEntry[];
 	note: string;
 	/** `read`: the user has seen all of it, so it can be answered. */
 	confirm?: { title: string; lines: string[]; scroll: number; read: boolean };
 };
-export type Hit = { x1: number; x2: number; y: number; id?: string; key?: string; goal?: { col: number; row: number } };
+export type Hit = { x1: number; x2: number; y: number; id?: string; key?: string; notice?: string; goal?: { col: number; row: number } };
 export type Drawn = { lines: string[]; hits: Hit[]; /** The furthest the open view can scroll. */ maxScroll: number; /** The same for the question, and how many of its lines fit. */ confirmScroll: number; confirmRoom: number };
 
 // ───────────────────────── text ─────────────────────────
@@ -359,6 +362,37 @@ function boardView(b: Board, s: Screen, h: number): { lines: string[]; hits: Hit
 	return { lines: lines.slice(0, h), hits: hits.filter(x => x.y <= h) };
 }
 
+/** What the chats want the user to see, on every screen until it is cleared: the newest three, or one line on a short pane. */
+function noticeBar(s: Screen, w: number): { lines: string[]; hits: Hit[] } {
+	const newest = s.notices.toSorted((a, b) => b.at - a.at);
+	if (!newest.length || s.view === "notices") return { lines: [], hits: [] };
+	if (s.h < 30 || s.view === "board") {
+		const count = newest.length > 1 ? `${newest.length} notices: ` : "";
+		return { lines: [cut(`${yellow("●")} ${yellow(count)}${newest[0].text}`, w)], hits: [{ x1: 1, x2: w, y: 1, notice: newest[0].id }] };
+	}
+	const inner = w - 4;
+	const lines = newest.slice(0, 3).map(n => {
+		const right = `${n.link ? cyan("↗ ") : ""}${dim(cut(w >= 60 ? `${n.project} · ${duration(s.now - n.at)}` : n.project, Math.floor(inner / 3)))}`;
+		return `${yellow("●")} ${pad(cut(n.text, inner - 4 - width(right)), inner - 4 - width(right))}  ${right}`;
+	});
+	const hits = lines.map((_, i) => ({ x1: 1, x2: w, y: i + 2, notice: newest[i].id }));
+	if (newest.length > 3) lines.push(dim(`  ${newest.length - 3} more`));
+	return { lines: box(lines, w, AMBER, bold(yellow("Notices"))), hits };
+}
+function noticesView(s: Screen, h: number): { lines: string[]; hits: Hit[] } {
+	const inner = s.w - 4;
+	if (!s.notices.length) return { lines: box(wrap(`Nothing to see. Tell a chat "let me know when this is ready, with a link to test it", and it leaves a notice here that stays until you clear it.`, inner).map(dim), s.w, FAINT, bold(gradient("Notices"))).slice(0, h), hits: [] };
+	const blocks = s.notices.map(n => {
+		const on = n.id === s.notice;
+		const lines = [...wrap(n.text, inner).map(l => (on ? bold(l) : l)), ...(n.link ? (on ? wrap(n.link, inner) : [cut(n.link, inner)]).map(cyan) : []), dim(cut(`${n.chat}${n.open ? "" : " (closed)"}`, inner))];
+		return box(lines, s.w, on ? "brand" : FAINT, on ? bold(n.project) : n.project, dim(duration(s.now - n.at)));
+	});
+	const { lines, tops } = stack(blocks, Math.max(0, s.notices.findIndex(n => n.id === s.notice)), h);
+	const hits: Hit[] = [];
+	for (const [i, top] of tops) for (let y = top; y < Math.min(lines.length, top + blocks[i].length); y++) hits.push({ x1: 1, x2: s.w, y: y + 1, notice: s.notices[i].id });
+	return { lines, hits };
+}
+
 function messageLines(entries: LogEntry[], s: Screen, w: number): string[] {
 	const name = (id: string, then: string) => s.rows.find(r => r.id === id)?.title ?? then;
 	return entries.flatMap(m => [
@@ -421,21 +455,16 @@ function bar(frac: number, w: number, warn = frac >= 0.8): string {
 	for (let i = 0; i < filled; i++) out += fg(warn ? (frac >= 0.9 ? RED : AMBER) : brand(i / Math.max(1, w - 1)), "━");
 	return out + fg(FAINT, "─".repeat(w - filled));
 }
-function spark(values: number[], w: number): string {
-	const v = values.length <= w ? values : Array.from({ length: w }, (_, i) => values[Math.floor(((i + 1) * values.length) / w) - 1]);
-	// Against its own peak, so the shape shows at low usage too; the bar above has the real level.
-	const top = Math.max(0.05, ...v);
-	return v.map((x, i) => fg(brand(i / Math.max(1, v.length - 1)), "▁▂▃▄▅▆▇█"[Math.max(0, Math.min(7, Math.floor((x / top) * 7.99)))])).join("");
-}
+/** Whose limit it is, by colour: Claude, a Claude model with a limit of its own (Fable), or Codex. None is a warning colour. */
+const limitColor = (id: string): RGB => (!id.startsWith("anthropic:") ? [95, 205, 190] : id.split(":").length > 2 ? [190, 140, 255] : [226, 140, 110]);
 function usagePanel(s: Screen, w: number): string[] {
 	if (!s.limits.length) return box([dim("Reading usage…")], w, "brand", bold(gradient("Usage")));
 	const inner = w - 4;
 	const name = 12;
 	const long = Math.max(4, inner - name - 14);
-	const lines = s.limits.flatMap(l => {
+	const lines = s.limits.map(l => {
 		const pct = `${Math.round(l.used * 100)}%`.padStart(4);
-		const line = `${pad(cut(l.name, name - 1), name)}${bar(l.used, long)} ${l.used >= 0.9 ? red(bold(pct)) : l.used >= 0.8 ? yellow(bold(pct)) : pct} ${dim(l.resetsAt ? duration(l.resetsAt - s.now) : "")}`;
-		return l.id === "anthropic:5h" && s.history.length > 1 && s.h >= 24 ? [line, `${dim(pad("  last 5 h", name))}${spark(s.history, long)}`] : [line];
+		return `${pad(fg(limitColor(l.id), cut(l.name, name - 1)), name)}${bar(l.used, long)} ${l.used >= 0.9 ? red(bold(pct)) : l.used >= 0.8 ? yellow(bold(pct)) : pct} ${dim(l.resetsAt ? duration(l.resetsAt - s.now) : "")}`;
 	});
 	const old = s.now - s.usageAt;
 	return box(lines, w, "brand", bold(gradient("Usage")), old > 5 * 60_000 ? yellow(`read ${duration(old)} ago`) : "");
@@ -469,6 +498,11 @@ export const KEYS: [string, string][] = [
 	["w", "watch its pull request, or stop watching"],
 	["o", "open its pull request in the browser"],
 	["", ""],
+	["i", "notices the chats left for you, and back"],
+	["Enter", "on a notice: open its link"],
+	["g", "on a notice: go to the chat that left it"],
+	["x", "on a notice: clear it"],
+	["", ""],
 	["b", "board of the project's larger goals, and back"],
 	["⇧Arrow", "on the board: move the goal (or H J K L)"],
 	["Tab", "on the board: the next project"],
@@ -490,6 +524,12 @@ function footer(s: Screen, w: number, row: Row | undefined): { text: string; hit
 		if (goal) keys.push(["⇧Arrow", "move", ""]);
 		if (goal?.chats.length) keys.push(["Enter", "go", "\r"]);
 		if (s.board && s.board.of > 1) keys.push(["Tab", "next project", "\t"]);
+	} else if (s.view === "notices") {
+		const n = s.notices.find(x => x.id === s.notice);
+		if (n?.link) keys.push(["Enter", "open link", "\r"]);
+		if (n) keys.push(["x", "clear", "x"]);
+		if (n?.open) keys.push(["g", "go to chat", "g"]);
+		keys.push(["Esc", "back", "\x1b"]);
 	} else {
 		if (row && !s.only) keys.push(["Enter", "go", "\r"]);
 		if (s.view === "list" && row && !s.only) keys.push(["Space", "details", " "]);
@@ -500,6 +540,7 @@ function footer(s: Screen, w: number, row: Row | undefined): { text: string; hit
 			if (step) keys.push(["p", step, "p"]);
 		}
 		if (s.rows.some(r => r.state === "blocked")) keys.push(["n", "next", "n"]);
+		if (s.notices.length) keys.push(["i", "notices", "i"]);
 		keys.push(["b", "board", "b"]);
 	}
 	// The way to every other key always fits.
@@ -538,9 +579,11 @@ export function draw(s: Screen): Drawn {
 	const w = s.w;
 	const row = s.rows.find(r => r.id === s.selected);
 	const hits: Hit[] = [];
-	// On a very short pane the chats matter more than the usage. The board needs all the room.
-	const usage = s.h >= 18 && s.view !== "board" ? usagePanel(s, w) : [];
-	const top = [header(s, w), ...usage, ...(s.paused ? [yellow(cut("Messages between agents are stopped. Press s to allow them.", w))] : [])];
+	// On a very short pane the chats matter more than the usage. The board and the notices need all the room.
+	const usage = s.h >= 18 && s.view !== "board" && s.view !== "notices" ? usagePanel(s, w) : [];
+	const notices = noticeBar(s, w);
+	for (const x of notices.hits) hits.push({ ...x, y: 1 + x.y });
+	const top = [header(s, w), ...notices.lines, ...usage, ...(s.paused ? [yellow(cut("Messages between agents are stopped. Press s to allow them.", w))] : [])];
 
 	const foot = footer(s, w, row);
 	let bottom = [s.note ? "" : foot.text];
@@ -572,7 +615,7 @@ export function draw(s: Screen): Drawn {
 	else if (view === "messages") body = scrolled(box(s.messages.length ? messageLines(s.messages.toReversed(), s, w - 4) : wrap("None yet. Ask a chat to work with another one, or to start a Codex or omp agent.", w - 4).map(dim), w, FAINT, bold(gradient("Messages between agents"))), w);
 	else if (view === "details") body = scrolled(detailLines(row, s, w), w);
 	else {
-		const list = view === "board" && s.board ? boardView(s.board, s, room) : cards(s, room);
+		const list = view === "notices" ? noticesView(s, room) : view === "board" && s.board ? boardView(s.board, s, room) : cards(s, room);
 		body = list.lines;
 		for (const x of list.hits) hits.push({ ...x, y: top.length + x.y });
 	}

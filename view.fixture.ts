@@ -31,4 +31,10 @@ export const board = (o: Partial<NonNullable<Screen["board"]>> = {}): NonNullabl
 	],
 	...o,
 });
-export const screen = (o: Partial<Screen>): Screen => ({ w: 80, h: 34, now, frame: 0, view: "list", rows, selected: "1", scroll: 0, limits: [{ id: "anthropic:5h", name: "Claude 5 h", used: 0.24, resetsAt: now + 80 * 60_000 }, { id: "anthropic:7d", name: "Claude week", used: 0.84, resetsAt: now + 3.4 * 86400_000 }, { id: "anthropic:7d:fable", name: "Fable week", used: 0.18, resetsAt: now + 3.4 * 86400_000 }, { id: "openai-codex:primary", name: "Codex 5 h", used: 1, resetsAt: now + 150 * 60_000 }, { id: "openai-codex:secondary", name: "Codex week", used: 0.16, resetsAt: now + 6.4 * 86400_000 }], usageAt: now, history: Array.from({ length: 60 }, (_, i) => 0.02 + (i / 60) ** 2 * 0.22), paused: false, messages: msgs, note: "", ...o });
+export const notices: Screen["notices"] = [
+	{ id: "n1", chat: "Map of the island", open: true, project: "trinbago3d", text: "The new map is ready to test: walk from the savannah to the harbour and check that nothing pops in", link: "http://localhost:5173/map?seed=42", at: min(4) },
+	{ id: "n2", chat: "Menu", open: false, project: "trinbago3d", text: "日本語のメニュー 🎉", at: min(200) },
+	{ id: "n3", chat: "Fix login retry", open: true, project: "sunday-market", text: "Choose the error text", link: `https://example.com/${"long/".repeat(30)}`, at: min(14) },
+	{ id: "n4", chat: "Fix login retry", open: true, project: "sunday-market", text: "Checkout can be tested", at: min(50) },
+];
+export const screen = (o: Partial<Screen>): Screen => ({ w: 80, h: 34, now, frame: 0, view: "list", rows, selected: "1", scroll: 0, limits: [{ id: "anthropic:5h", name: "Claude 5 h", used: 0.24, resetsAt: now + 80 * 60_000 }, { id: "anthropic:7d", name: "Claude week", used: 0.84, resetsAt: now + 3.4 * 86400_000 }, { id: "anthropic:7d:fable", name: "Fable week", used: 0.18, resetsAt: now + 3.4 * 86400_000 }, { id: "openai-codex:primary", name: "Codex 5 h", used: 1, resetsAt: now + 150 * 60_000 }, { id: "openai-codex:secondary", name: "Codex week", used: 0.16, resetsAt: now + 6.4 * 86400_000 }], usageAt: now, paused: false, messages: msgs, note: "", notices: [], ...o });

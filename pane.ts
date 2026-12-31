@@ -8,14 +8,14 @@ import { basename, join } from "node:path";
 import { type Column, moveGoal, readBoard } from "./board.ts";
 import { type Agent as Chat, allAgents, checkoutOf, DIR, folderOf, isPaused, type LogEntry, listAgents, loadAgent, plain, projectOf, readLog, repoRoot, setPaused } from "./bus.ts";
 import { type Changes, changesIn } from "./changes.ts";
+import { clearNotice, listNotices, type Notice } from "./notices.ts";
 import { isWatching, type Plan, type PullState, planNext, pullState, unwatch, watch } from "./pulls.ts";
-import { goToBlock, needsYou, programStatus, type RexStatus, rex } from "./rex.ts";
+import { goToBlock, needsYou, openPage, programStatus, type RexStatus } from "./rex.ts";
 import { OMP as findOmp, openReview, reviewByOther } from "./start.ts";
 import { type Drawn, draw as drawScreen, columns, inOrder, type Limit, type Row, type Screen, type State } from "./view.ts";
 
 mkdirSync(DIR, { recursive: true });
 const PREFS = join(DIR, "pane-prefs.json");
-const HISTORY = join(DIR, "usage-history.json");
 const anchorArg = process.argv.indexOf("--anchor");
 const ANCHOR = anchorArg > 0 ? process.argv[anchorArg + 1] : (process.env.REX_OVERVIEW_ANCHOR ?? "");
 const OMP = findOmp();
@@ -33,7 +33,6 @@ const projects = new Map<string, string>();
 let messages: LogEntry[] = [];
 /** The last answer for each provider, so one that cannot be read just now keeps its bars. */
 const usage = new Map<string, { at: number; limits: Limit[] }>();
-let history: { at: number; used: number }[] = [];
 let paused = isPaused();
 
 let view: Screen["view"] = "list";
@@ -49,6 +48,9 @@ let boardOf = "";
 let boards: string[] = [];
 let board: Column[] | undefined;
 let goal = { col: 0, row: 0, title: "" };
+let notices: Notice[] = [];
+/** Id of the chosen notice. */
+let notice = "";
 /** The main folder of each chat's project. */
 const roots = new Map<string, string | undefined>();
 let asked: { plan: Plan; at: number; scroll: number; read: boolean } | undefined;
@@ -57,10 +59,6 @@ let doing = false;
 let drawn: Drawn = { lines: [], hits: [], maxScroll: 0, confirmScroll: 0, confirmRoom: 0 };
 try {
 	only = JSON.parse(readFileSync(PREFS, "utf8")).mode === "chat";
-} catch {}
-try {
-	const saved: unknown = JSON.parse(readFileSync(HISTORY, "utf8"));
-	if (Array.isArray(saved)) history = saved.filter(h => typeof h?.at === "number" && typeof h.used === "number");
 } catch {}
 
 function loadChats() {
@@ -74,6 +72,7 @@ function loadChats() {
 		roots.set(c.sessionId, repoRoot(folderOf(c)));
 	}
 	if (view === "board") loadBoard();
+	notices = listNotices().map(n => ({ ...n, text: oneLine(n.text), fromName: oneLine(n.fromName), projectName: oneLine(n.projectName) }));
 	messages = readLog().slice(-200).map(m => ({ ...m, text: oneLine(m.text), fromName: oneLine(m.fromName), toName: oneLine(m.toName) }));
 	paused = isPaused();
 }
@@ -97,6 +96,12 @@ async function loadStatus() {
 
 /** The chat whose details are on the screen. */
 const inView = (): Chat | undefined => (only ? chats.find(c => c.rexBlock && c.rexBlock === ANCHOR) : view === "details" ? chats.find(c => c.sessionId === selected) : undefined);
+
+/** Beside one chat, or in its details, only what is about its project. */
+function noticesHere(): Notice[] {
+	const c = inView();
+	return c ? notices.filter(n => n.from === c.sessionId || n.project === (roots.get(c.sessionId) ?? projectOf(c).key)) : notices;
+}
 
 const pullAt = new Map<string, number>();
 const lastState = new Map<string, string>();
@@ -174,11 +179,6 @@ async function loadUsage() {
 			// Signed out, most likely.
 			else if (at - (usage.get(provider)?.at ?? at) > 3600_000) usage.delete(provider);
 		}
-		const five = usage.get("anthropic");
-		const used = five?.at === at && five.limits.find(l => l.id === "anthropic:5h")?.used;
-		if (typeof used !== "number") return;
-		history = [...history, { at, used }].filter(h => at - h.at < 5 * 3600_000).slice(-300);
-		writeFileSync(HISTORY, JSON.stringify(history));
 	} catch {}
 }
 
@@ -214,6 +214,8 @@ function draw() {
 	const rows = inOrder(chats.map(toRow));
 	const beside = only ? (chats.find(c => c.rexBlock && c.rexBlock === ANCHOR)?.sessionId ?? "") : undefined;
 	if (beside === undefined && !rows.some(r => r.id === selected) && view !== "details") selected = rows[0]?.id ?? "";
+	const here = noticesHere();
+	if (!here.some(n => n.id === notice)) notice = here[0]?.id ?? "";
 	drawn = drawScreen({
 		w: Math.max(24, (process.stdout.columns ?? 80) - 1),
 		h: Math.max(8, process.stdout.rows ?? 30),
@@ -232,10 +234,14 @@ function draw() {
 			col: goal.col,
 			row: goal.row,
 		},
+		notices: here.map(n => {
+			const chat = chats.find(c => c.sessionId === n.from);
+			return { id: n.id, chat: chat?.title || n.fromName, open: !!chat, project: n.projectName, text: n.text, link: n.link, at: n.at };
+		}),
+		notice,
 		// In the order of PROVIDERS; the age shown is that of the oldest.
 		limits: Object.keys(PROVIDERS).flatMap(p => usage.get(p)?.limits ?? []),
 		usageAt: Math.min(...[...usage.values()].map(u => u.at)),
-		history: history.map(h => h.used),
 		paused,
 		messages,
 		note,
@@ -319,7 +325,7 @@ function openInBrowser() {
 	void act("Opening", async agent => {
 		const url = pulls.get(agent.sessionId)?.pull?.url;
 		if (!url) return "This chat has no pull request.";
-		await rex(["open", url]);
+		await openPage(url);
 		return "";
 	});
 }
@@ -394,6 +400,41 @@ function onBoardKey(k: string): boolean {
 	return true;
 }
 
+// ───────────────────────── notices ─────────────────────────
+function showNotices(id = noticesHere()[0]?.id) {
+	notice = id ?? "";
+	show("notices");
+}
+async function openLink() {
+	const n = notices.find(x => x.id === notice);
+	if (!n?.link) return tell("This notice has no link.");
+	try {
+		await openPage(n.link);
+		tell("Opened. The notice stays until you clear it with x.");
+	} catch (e) {
+		tell(`Could not open it: ${e instanceof Error ? e.message : e}`);
+	}
+}
+/** Keys that mean something else among the notices. Returns false for the others. */
+function onNoticeKey(k: string): boolean {
+	const all = noticesHere();
+	const at = all.findIndex(n => n.id === notice);
+	const step = { "\x1b[A": -1, k: -1, "\x1b[B": 1, j: 1, "\x1b[5~": -5, "\x1b[6~": 5 }[k];
+	if (step) notice = all[Math.max(0, Math.min(all.length - 1, at + step))]?.id ?? "";
+	else if (k === "\r") void openLink();
+	else if (k === "g") {
+		const c = chats.find(x => x.sessionId === all[at]?.from);
+		if (c) void go(c);
+		else tell("That chat has closed.");
+	} else if (k === "x" && all[at]) {
+		clearNotice(notice);
+		notices = notices.filter(n => n.id !== notice);
+		notice = (all[at + 1] ?? all[at - 1])?.id ?? "";
+		if (!notice) show("list");
+	} else return false;
+	return true;
+}
+
 function quit() {
 	process.stdout.write("\x1b[?1000l\x1b[?1006l\x1b[?25h\x1b[?1049l");
 	process.exit(0);
@@ -435,10 +476,15 @@ function onKey(k: string) {
 		return draw();
 	}
 	if (view === "board" && onBoardKey(k)) return draw();
+	if (view === "notices" && onNoticeKey(k)) return draw();
 	switch (k) {
 		case "b":
 			if (view === "board") show("list");
 			else openBoard();
+			break;
+		case "i":
+			if (view === "notices") show("list");
+			else showNotices();
 			break;
 		case "q":
 			// Leaving now could stop it half way.
@@ -511,11 +557,17 @@ function onMouse(b: number, x: number, y: number, press: boolean) {
 	if (b === 64 || b === 65) {
 		if (asked) asked.scroll = Math.max(0, asked.scroll + (b === 64 ? -1 : 1));
 		else if (view === "board") choose(goal.col, goal.row + (b === 64 ? -1 : 1));
+		else if (view === "notices") onNoticeKey(b === 64 ? "k" : "j");
 		else move(b === 64 ? -1 : 1);
 	} else if (b === 0 && press) {
 		const hit = drawn.hits.find(r => y === r.y && x >= r.x1 && x <= r.x2);
 		if (hit?.key) return onKey(hit.key);
 		if (hit?.goal && !asked) choose(hit.goal.col, hit.goal.row);
+		if (hit?.notice && !asked) {
+			// A second click on the chosen one opens its link.
+			if (view === "notices" && notice === hit.notice) void openLink();
+			else showNotices(hit.notice);
+		}
 		if (hit?.id && !asked) {
 			selected = hit.id;
 			show("details");

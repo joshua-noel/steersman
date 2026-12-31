@@ -4,6 +4,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { resolve } from "node:path";
 import { BOARD, describeBoard, findGoal, moveGoal, readBoard } from "./board.ts";
+import { leaveNotice, noticeLeft } from "./notices.ts";
 import { type Agent, answer, askText, box, checkoutOf, describeAgents, findAgent, findProject, folderOf, handle, type Helper, isPaused, lateReplyText, listAgents, LIMITS, loadAgent, type Message, nameOf, type Phase, projectOf, readLog, refuseAll, refuseStarted, repoRoot, saveAgent, send, settleLost, takeFromUser, takeNext, tellAsUser, takeReply, touch, waitingReplies, waitReply, withdraw } from "./bus.ts";
 import { changesIn, describeChanges, diffOf, splitDiff } from "./changes.ts";
 import { checkWatch, isWatching, pullState, unwatch, watch } from "./pulls.ts";
@@ -27,7 +28,7 @@ type Live = {
 	waitingFor: Set<string>;
 	timers: NodeJS.Timeout[];
 };
-const MAIN_ONLY = ["set_goal", "list_agents", "ask_agent", "answer_agent", "start_agent", "review_changes", "watch_pull_request"];
+const MAIN_ONLY = ["set_goal", "notify_user", "list_agents", "ask_agent", "answer_agent", "start_agent", "review_changes", "watch_pull_request"];
 const howToAnswer = (id: string) => `When the work is done, call answer_agent with id ${id} and your complete answer, before you end your turn. Only what you pass to it is sent; the rest of what you write stays in this chat.`;
 
 // Todo phases and job snapshots are host data whose exact shape is not
@@ -153,7 +154,7 @@ export default function steersman(pi: ExtensionAPI) {
 				{
 					customType: "overview",
 					content:
-						"Overview pane: once you know what this chat is for, call set_goal with its end goal in one plain line (under 100 characters), and the folder of the repository or worktree you are changing, if any. Call it again when either changes. For work of three or more steps keep your todo list current: the user follows it in the pane.",
+						"Overview pane: once you know what this chat is for, call set_goal with its end goal in one plain line (under 100 characters), and the folder of the repository or worktree you are changing, if any. Call it again when either changes. For work of three or more steps keep your todo list current: the user follows it in the pane. When they ask to be told once something is ready, or you finish something they must test or decide, call notify_user, with a link if there is one.",
 					display: false,
 				},
 				{ deliverAs: "nextTurn" },
@@ -507,6 +508,26 @@ export default function steersman(pi: ExtensionAPI) {
 			} else if (board?.length && p.board_goal === undefined && !live.agent.card) onBoard = `. This project's board has these larger goals: ${describeBoard(board)}. If this work serves one, call set_goal again with board_goal`;
 			saveAgent(live.agent);
 			return say(`Goal set: ${live.agent.goal}${p.folder && !root ? `. ${p.folder} is not in a git repository, so the pane cannot show its changes` : root ? `. Working in ${root}` : ""}${onBoard}`);
+		},
+	});
+
+	pi.registerTool({
+		name: "notify_user",
+		label: "Notify user",
+		description:
+			"Leave the user a notice, with a link to open, that stays in their steersman pane until they clear it. Use it when they ask to be told once something is ready, and when you finish something they must test or decide. First check that the link works and that what serves it keeps running after your turn. Not for progress, or for what your reply alone can say.",
+		parameters: z.object({
+			text: z.string().describe("One plain line: what is ready and what the user should do, under 300 characters"),
+			link: z.string().optional().describe("Full http or https address where the user can see or test it"),
+			replaces: z.string().optional().describe("Id of your earlier notice that this one updates"),
+		}),
+		async execute(_id, params) {
+			if (!live) return say("Only the main chat can leave a notice.");
+			try {
+				return say(noticeLeft(leaveNotice(live.agent, params as { text: string; link?: string; replaces?: string })));
+			} catch (e) {
+				return say(`No notice left: ${e instanceof Error ? e.message : e}`);
+			}
 		},
 	});
 

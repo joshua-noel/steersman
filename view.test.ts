@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { detailLines, draw, inOrder, width } from "./view.ts";
 import type { Screen } from "./view.ts";
-import { board, rows, screen } from "./view.fixture.ts";
+import { board, notices, rows, screen } from "./view.fixture.ts";
 
 const text = (lines: string[]) => lines.map(l => l.replace(/\x1b\[[0-9;]*m/g, "")).join("\n");
 const confirm = { title: "Merge pull request #139 of a repository with quite a long name?", lines: ["one", "  two"], scroll: 0, read: false };
@@ -10,7 +10,7 @@ const confirm = { title: "Merge pull request #139 of a repository with quite a l
 test("every view fits its pane at any size, and always shows the way to all keys or an answer", () => {
 	for (const w of [24, 50, 80, 120, 200])
 		for (const h of [8, 14, 40])
-			for (const o of [{}, { view: "details" }, { view: "messages" }, { view: "keys" }, { view: "board", board: board() }, { view: "board", board: board({ columns: undefined }) }, { view: "board", board: board({ columns: [] }) }, { confirm }, { note: "x ".repeat(300) }, { rows: [], limits: [] }, { paused: true, scroll: 99 }, { only: true }] as Partial<Screen>[]) {
+			for (const o of [{}, { view: "details" }, { view: "messages" }, { view: "keys" }, { view: "board", board: board() }, { view: "board", board: board({ columns: undefined }) }, { view: "board", board: board({ columns: [] }) }, { notices }, { notices, view: "details" }, { notices, view: "board", board: board() }, { notices, view: "notices", notice: "n3" }, { view: "notices" }, { notices, confirm }, { confirm }, { note: "x ".repeat(300) }, { rows: [], limits: [] }, { paused: true, scroll: 99 }, { only: true }] as Partial<Screen>[]) {
 				const d = draw(screen({ w, h, ...o }));
 				const at = `${w}x${h} ${JSON.stringify(Object.keys(o))}`;
 				assert.ok(d.lines.length <= h, `${at}: ${d.lines.length} lines`);
@@ -40,6 +40,22 @@ test("the chosen goal stays on the board at any size, with the chats that work o
 	assert.match(all, /Later 9 .*Next 2 .*Doing 2 .*Done 0/);
 	assert.match(all, /Fix login retry/);
 	assert.match(all, /2\/4 steps/);
+});
+
+test("notices show on every screen, and the chosen one with its whole link", () => {
+	for (const w of [24, 50, 120])
+		for (const h of [8, 20, 40]) {
+			for (const o of [{}, { view: "details" }, { view: "board", board: board() }, { view: "messages" }] as Partial<Screen>[]) {
+				const d = draw(screen({ w, h, notices, ...o }));
+				const hit = d.hits.find(x => x.notice === "n1");
+				assert.ok(hit, `${w}x${h}`);
+				assert.match(text([d.lines[hit.y - 1]]), /●/, `${w}x${h}: the click lands on the notice`);
+			}
+			for (const n of notices) assert.ok(draw(screen({ w, h, notices, view: "notices", notice: n.id })).hits.some(x => x.notice === n.id), `${n.id} at ${w}x${h}`);
+		}
+	const all = text(draw(screen({ w: 60, h: 40, notices, view: "notices", notice: "n3" })).lines).replace(/[│\s]/g, "");
+	assert.ok(all.includes(notices[2].link as string));
+	assert.match(all, /Menu\(closed\)/);
 });
 
 test("clicking a key in the footer or the question presses that key", () => {

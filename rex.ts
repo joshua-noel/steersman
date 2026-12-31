@@ -1,11 +1,26 @@
 // What steersman asks of Rex: each agent's status, and moving the user to a chat.
 import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { type Agent, listAgents, nameOf } from "./bus.ts";
 import { REX } from "./start.ts";
 
 export type RexStatus = { state: string; kind?: string; msg?: string; updated_at?: string };
 
 const rexPath = REX();
+/** Opens a web address in the user's browser. Throws when it cannot. */
+export async function openPage(url: string) {
+	const run = promisify(execFile);
+	const options = { windowsHide: true, timeout: 8000 };
+	try {
+		// Rex opens it where the user sits, also when this runs on another computer.
+		await run(rexPath, ["open", url], options);
+	} catch {
+		// Rex refuses while Remote Control is off in its settings.
+		if (process.platform === "darwin") await run("open", [url], options);
+		else if (process.platform === "win32") await run("rundll32", ["url.dll,FileProtocolHandler", url], options);
+		else await run("xdg-open", [url], options);
+	}
+}
 export function rex(args: string[], timeout = 8000): Promise<string> {
 	const { promise, resolve } = Promise.withResolvers<string>();
 	execFile(rexPath, args, { windowsHide: true, timeout, encoding: "utf8", maxBuffer: 4 << 20 }, (_e, out) => resolve(out ?? ""));

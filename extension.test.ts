@@ -12,6 +12,7 @@ process.env.STEERSMAN_DIR = join(root, "data");
 // Loaded after STEERSMAN_DIR is set: bus.ts reads it once, and tests must not touch real chats.
 const bus = await import("./bus.ts");
 const { default: steersman } = await import("./extension.ts");
+const { listNotices } = await import("./notices.ts");
 after(() => rmSync(root, { recursive: true, force: true }));
 beforeEach(() => rmSync(process.env.STEERSMAN_DIR as string, { recursive: true, force: true }));
 mkdirSync(join(root, "repo", ".git"), { recursive: true });
@@ -93,6 +94,17 @@ test("set_goal names the board's goals, links the chat to one and moves it", asy
 	assert.equal(card(), "Calendar");
 	await chat.call("set_goal", { goal: "g", board_goal: "" });
 	assert.equal(card(), undefined);
+});
+
+test("notify_user leaves a notice under the project the chat works in, and says why when it cannot", async t => {
+	const chat = fakeOmp(t, "chat-notice1");
+	assert.match(await chat.call("notify_user", { text: "x" }), /Only the main chat/);
+	await chat.emit("session_start");
+	assert.match(await chat.call("notify_user", { text: "Ready", link: "localhost:3000" }), /No notice left: .*http/);
+	const said = await chat.call("notify_user", { text: "Ready", link: "http://localhost:3000" });
+	const [n, ...others] = listNotices();
+	assert.ok(said.includes(n.id) && !others.length);
+	assert.deepEqual([n.projectName, n.from, n.link], ["repo", "chat-notice1", "http://localhost:3000/"]);
 });
 
 test("a question is delivered, and only what answer_agent gets is sent back", async t => {
